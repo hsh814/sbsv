@@ -1,4 +1,6 @@
-from typing import Any, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
+
+_Fallback = Callable[[str, Optional[int], str, int], Any]
 
 class NativeParseError(ValueError): ...
 
@@ -11,7 +13,15 @@ def compile_parser(
     save_ignored: bool = ...,
 ) -> Any: ...
 def parse_rows(
-    parser: Any, content: str, buckets: Tuple[List[Any], ...]
+    parser: Any,
+    content: str,
+    buckets: Tuple[List[Any], ...],
+    fallback: Optional[_Fallback] = ...,
 ) -> List[Any]: ...
-def parse_line(parser: Any, line: str, line_number: int = ...) -> Optional[Any]: ...
+def parse_line(
+    parser: Any,
+    line: str,
+    line_number: Optional[int] = ...,
+    fallback: Optional[_Fallback] = ...,
+) -> Optional[Any]: ...
 def version() -> Tuple[int, int, int]: ...

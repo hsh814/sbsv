@@ -41,6 +41,44 @@ class TestNativeBackend(unittest.TestCase):
         self.assertEqual(row["$level"], "INFO")
         self.assertEqual(row["value"], 3)
 
+    @unittest.skipUnless(sbsv.native_available(), "native extension is unavailable")
+    def test_empty_list_tokens_parse_without_fallback(self):
+        from sbsv import _native
+
+        schema = "[def] [pc: int] [dst: int] [src: list[int]]"
+        backend = sbsv.parser().add_schema(schema)._get_native_backend()
+        pure = sbsv.parser(use_native=False).add_schema(schema)
+        cases = [
+            ("[]", []),
+            ('""', []),
+            ("[ ] []", []),
+            ("[] [1] [] [2] [ ]", [1, 2]),
+        ]
+        lines = [f"[def] [pc 1] [dst 3] [src {value}]" for value, _ in cases]
+        # The public wrapper retries in Python on native errors. Exercise
+        # both extension entry points directly so that retry cannot hide one.
+        rows = _native.parse_rows(backend, "\n".join(lines), ([],))
+        self.assertEqual(rows, pure.loads("\n".join(lines))["def"])
+        for i, (line, (_, expected)) in enumerate(zip(lines, cases)):
+            self.assertEqual(rows[i]["src"], expected)
+            self.assertEqual(_native.parse_line(backend, line), rows[i])
+        with self.assertRaises(_native.NativeParseError):
+            _native.parse_line(backend, "[def] [pc 1] [dst 3] [src [] [bad]]")
+
+    @unittest.skipUnless(sbsv.native_available(), "native extension is unavailable")
+    def test_empty_tokens_are_skipped_before_custom_conversion(self):
+        from sbsv import _native
+
+        calls = []
+        parser = sbsv.parser().add_custom_type("record", lambda s: calls.append(s) or s)
+        parser.add_schema("[data] [words: list[str]] [values: list[record]]")
+        row = _native.parse_line(
+            parser._get_native_backend(),
+            '[data] [words [] [""] [one]] [values [ ] [two] [] [""]]',
+        )
+        self.assertEqual(row, {"words": ["", "one"], "values": ["two", ""]})
+        self.assertEqual(calls, ["two", ""])
+
     def test_native_backend_falls_back_for_python_integer_syntax(self):
         parser = sbsv.parser()
         parser.add_schema("[data] [value: int]")
@@ -139,7 +177,7 @@ class TestNativeBackend(unittest.TestCase):
             self.assertIs(item, parser.data[i + 1 + (i >= 333)])
         self.assertEqual([row.id for row in parser.data], list(range(802)))
 
-    def test_late_fallback_discards_already_converted_batches(self):
+    def test_late_fallback_preserves_row_ids_without_duplicates(self):
         parser = sbsv.parser()
         parser.add_schema("[item] [id: int]")
         lines = "".join(f"[item] [id {i}]\n" for i in range(600))

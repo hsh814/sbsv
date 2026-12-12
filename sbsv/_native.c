@@ -37,8 +37,7 @@ static int unicode_as_c_string(
     PyObject* value,
     const char** output,
     Py_ssize_t* length,
-    const char* context,
-    PyObject* nul_error
+    const char* context
 ) {
     const char* encoded;
     Py_ssize_t encoded_length;
@@ -52,7 +51,7 @@ static int unicode_as_c_string(
         return 0;
     }
     if (memchr(encoded, '\0', (size_t)encoded_length) != NULL) {
-        PyErr_Format(nul_error, "%s contains an embedded NUL character", context);
+        PyErr_Format(PyExc_ValueError, "%s contains an embedded NUL character", context);
         return 0;
     }
     *output = encoded;
@@ -364,7 +363,7 @@ static PyObject* native_compile_parser(PyObject* self, PyObject* args, PyObject*
                 PyErr_SetString(PyExc_TypeError, "custom type converter must be callable");
                 goto fail;
             }
-            if (!unicode_as_c_string(key, &type_name, &type_name_length, "custom type name", PyExc_ValueError)) {
+            if (!unicode_as_c_string(key, &type_name, &type_name_length, "custom type name")) {
                 goto fail;
             }
             (void)type_name_length;
@@ -388,7 +387,7 @@ static PyObject* native_compile_parser(PyObject* self, PyObject* args, PyObject*
                 ignored_prefix_object,
                 &prefix,
                 &prefix_length,
-                "ignored_prefix", PyExc_ValueError)) {
+                "ignored_prefix")) {
             goto fail;
         }
         (void)prefix_length;
@@ -403,7 +402,7 @@ static PyObject* native_compile_parser(PyObject* self, PyObject* args, PyObject*
         PyObject* schema_object = PySequence_Fast_GET_ITEM(schemas, i);
         const char* schema;
         Py_ssize_t schema_length;
-        if (!unicode_as_c_string(schema_object, &schema, &schema_length, "schema", PyExc_ValueError)) {
+        if (!unicode_as_c_string(schema_object, &schema, &schema_length, "schema")) {
             goto fail;
         }
         (void)schema_length;
@@ -454,6 +453,8 @@ static PyObject* native_parse_rows(PyObject* self, PyObject* args) {
     PyObject* capsule;
     PyObject* content;
     PyObject* buckets;
+    PyObject* fallback = Py_None;
+    PyObject* reason = NULL;
     PyObject* rows;
     native_parser* state;
     sbsv_reader reader = {0};
@@ -462,13 +463,18 @@ static PyObject* native_parse_rows(PyObject* self, PyObject* args) {
     size_t limit, i;
 
     (void)self;
-    if (!PyArg_ParseTuple(args, "OUO!:parse_rows", &capsule, &content, &PyTuple_Type, &buckets)) {
+    if (!PyArg_ParseTuple(args, "OUO!|O:parse_rows", &capsule, &content, &PyTuple_Type, &buckets, &fallback)) {
         return NULL;
     }
     state = native_parser_from_capsule(capsule);
-    if (state == NULL || !unicode_as_c_string(content, &reader.cursor, &length, "content", NativeParseError)) {
+    if (state == NULL) {
         return NULL;
     }
+    reader.cursor = PyUnicode_AsUTF8AndSize(content, &length);
+    if (reader.cursor == NULL) {
+        return NULL;
+    }
+    reader.end = reader.cursor + length;
     if ((size_t)PyTuple_GET_SIZE(buckets) != state->schema_cache_count) {
         PyErr_SetString(PyExc_ValueError, "expected one row list per schema");
         return NULL;
@@ -484,10 +490,10 @@ static PyObject* native_parse_rows(PyObject* self, PyObject* args) {
     if (rows == NULL) {
         return NULL;
     }
-    /* Custom callbacks must not run before the entire input is known to
-     * parse successfully: a later syntax error can trigger Python fallback. */
-    limit = PyDict_Size(state->custom_types) == 0 ? 256 : SIZE_MAX;
-    while (*reader.cursor != '\0') {
+    /* No completed row is ever retried. In strict mode, keep deferring
+     * custom conversions until structural parsing has succeeded. */
+    limit = fallback == Py_None && PyDict_Size(state->custom_types) != 0 ? SIZE_MAX : 256;
+    while (reader.cursor < reader.end) {
         sbsv_status status;
         Py_ssize_t base = PyList_GET_SIZE(rows);
 
@@ -495,8 +501,17 @@ static PyObject* native_parse_rows(PyObject* self, PyObject* args) {
         status = sbsv_read_batch(state->parser, &reader, &batch, limit);
         Py_END_ALLOW_THREADS
         if (status != SBSV_OK) {
-            set_status_error(status, state->parser, NativeParseError);
-            goto fail;
+            if (status != SBSV_ERR_INVALID_ARG || fallback == Py_None) {
+                set_status_error(status, state->parser, NativeParseError);
+                goto fail;
+            }
+            /* The cursor already points past the rejected line. Save its
+             * error before earlier converters can re-enter the parser. */
+            const char* detail = sbsv_parser_last_error(state->parser);
+            reason = PyUnicode_FromString(detail ? detail : sbsv_status_str(status));
+            if (reason == NULL) {
+                goto fail;
+            }
         }
         for (i = 0; i < batch.count; ++i) {
             PyObject* row = row_to_python(state, batch.rows[i], base + (Py_ssize_t)i);
@@ -518,12 +533,32 @@ static PyObject* native_parse_rows(PyObject* self, PyObject* args) {
             }
         }
         sbsv_clear_batch(&batch);
+        if (reason != NULL) {
+            PyObject* line = PyUnicode_DecodeUTF8(reader.line, (Py_ssize_t)reader.length, "strict");
+            if (line == NULL) {
+                goto fail;
+            }
+            PyObject* row = PyObject_CallFunction(
+                fallback, "OnOn", line, (Py_ssize_t)reader.line_number, reason, PyList_GET_SIZE(rows)
+            );
+            Py_DECREF(line);
+            Py_CLEAR(reason);
+            if (row == NULL) {
+                goto fail;
+            }
+            int added = row == Py_None ? 0 : PyList_Append(rows, row);
+            Py_DECREF(row);
+            if (added < 0) {
+                goto fail;
+            }
+        }
     }
     free(batch.rows);
     free(reader.tokens.items);
     return rows;
 
 fail:
+    Py_XDECREF(reason);
     sbsv_clear_batch(&batch);
     free(batch.rows);
     free(reader.tokens.items);
@@ -541,20 +576,29 @@ static PyObject* native_parse_line(PyObject* self, PyObject* args) {
     native_parser* state;
     const char* line;
     Py_ssize_t line_length;
+    PyObject* number = Py_None;
+    PyObject* fallback = Py_None;
     Py_ssize_t line_number = 0;
     sbsv_row* row = NULL;
     sbsv_status status;
     PyObject* result;
 
     (void)self;
-    if (!PyArg_ParseTuple(args, "OU|n:parse_line", &capsule, &line_object, &line_number)) {
+    if (!PyArg_ParseTuple(args, "OU|OO:parse_line", &capsule, &line_object, &number, &fallback)) {
         return NULL;
     }
     state = native_parser_from_capsule(capsule);
     if (state == NULL) {
         return NULL;
     }
-    if (!unicode_as_c_string(line_object, &line, &line_length, "line", NativeParseError)) {
+    if (number != Py_None) {
+        line_number = PyNumber_AsSsize_t(number, PyExc_OverflowError);
+        if (line_number == -1 && PyErr_Occurred()) {
+            return NULL;
+        }
+    }
+    line = PyUnicode_AsUTF8AndSize(line_object, &line_length);
+    if (line == NULL) {
         return NULL;
     }
 
@@ -566,14 +610,22 @@ static PyObject* native_parse_line(PyObject* self, PyObject* args) {
             &state->line_tokens, &row
         );
     } else {
+        sbsv_token_buffer tokens = {0};
         Py_BEGIN_ALLOW_THREADS
-        status = sbsv_parser_parse_line_detached(state->parser, line, (size_t)line_number, &row);
+        status = sbsv_parse_line_buffer(
+            state->parser, line, (size_t)line_length, (size_t)line_number, &tokens, &row
+        );
+        free(tokens.items);
         Py_END_ALLOW_THREADS
     }
+    if (status == SBSV_ERR_INVALID_ARG && fallback != Py_None) {
+        const char* detail = sbsv_parser_last_error(state->parser);
+        return PyObject_CallFunction(
+            fallback, "OOsn", line_object, number, detail ? detail : sbsv_status_str(status), (Py_ssize_t)-1
+        );
+    }
     if (status != SBSV_OK) {
-        if (!PyErr_Occurred()) {
-            set_status_error(status, state->parser, NativeParseError);
-        }
+        set_status_error(status, state->parser, NativeParseError);
         return NULL;
     }
     if (row == NULL) {

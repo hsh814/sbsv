@@ -67,11 +67,38 @@ parser = sbsv.parser(use_native=False)  # forces the pure Python parser
 
 Notes on parser lifecycle and execution:
 - Native `load()` reads the supplied text stream in one operation; use `use_native=False` when input must be consumed line by line.
-- With no custom types registered, native bulk parsing converts rows in batches to limit temporary memory. The input and the returned Python rows still occupy memory; use `parse_line_detached()` for streaming without retaining rows.
+- Native bulk parsing normally converts rows in batches to limit temporary memory. The input and returned Python rows still occupy memory; use `parse_line_detached()` for streaming without retaining rows.
 - Each `load()` or `loads()` call replaces that parser's previous rows and group state.
 - `parse_line()` is the incremental, append-oriented API; call `parser.post_process()` after the final line to populate `parser.get_result()` and close any open trailing group.
 - `clone()` copies parser configuration (custom types, ignored prefix, schemas, and groups) with independent result and group state.
 - `libsbsv` also provides a standalone C API for C and C++ projects. See [libsbsv/README.md](https://github.com/hsh814/sbsv/blob/master/libsbsv/README.md).
+
+### Native fallback and diagnostics
+
+If the native parser rejects a line, the default parser retries **only that
+line** in Python and resumes native parsing on the next line. For example,
+Python accepts non-ASCII decimal digits and strings with embedded NULs.
+If Python also rejects the line, parsing fails with its original line number.
+Ignored unknown schemas are not retries.
+
+```python
+parser = sbsv.parser().add_schema("[node] [id: int]")
+parser.loads("[node] [id 1]\n[node] [id ٢]\n[node] [id 3]")
+if sbsv.native_available():
+    assert parser.fallback_count == 1
+    assert parser.fallback_stats["last_line"] == 2
+```
+
+`fallback_stats` is a snapshot with `count`, `last_line`, and `last_reason`
+(the native error, which may include input text). It counts attempted retries,
+not successful rows. `load()` and `loads()` reset the counters; incremental
+and detached calls accumulate them. Use `reset_fallback_stats()` to reset them
+without changing results. Clones start with fresh counters. Running without
+the extension or with `use_native=False` is not a retry.
+
+Use `sbsv.parser(strict_native=True)` to raise `ValueError` on native rejection
+instead of retrying. This requires the extension and cannot be combined with
+`use_native=False`. `ignore_unknown` still controls unknown schemas independently.
 
 ## Details
 
@@ -97,6 +124,11 @@ text outside `[...]` are ignored during parsing.
 ```
 Sub-schemas can be nested to arbitrary depth (e.g., `[a] [b] [c] [val: int]`
 produces `result["a"]["b"]["c"]`).
+
+Schema components must be consecutive: `[graph] [] [node] [id 1]` is **not**
+a `[graph] [node]` record. It is skipped by default and rejected with
+`ignore_unknown=False`. Blank tokens in the field body are ignored. Unicode
+whitespace is accepted between keys and values.
 
 However, a schema name cannot be a prefix of another registered schema name:
 once `[my-schema] [sub-schema] ...` is registered, you cannot register
@@ -315,6 +347,10 @@ Built-in types are `str`, `int`, `hex`, `float`, `bool`, and `null`:
 - `bool`: case-insensitive `t`, `true`, `y`, `yes`, `1` (`True`) or `f`, `false`, `n`, `no`, `0` (`False`).
 - `null`: case-insensitive `"null"`, producing `None`.
 
+Numeric fields accept Python-style digit separators, including `1_000`,
+`0x_FF_FF` and `1.0e1_0`. Quoted numbers, booleans and nulls allow surrounding
+whitespace. Quoted strings and custom converter inputs retain their whitespace.
+
 Schema types are validated when `add_schema()` is called. Unknown types,
 including unknown list subtypes, raise `ValueError`. No registration or Python
 callback is required for built-in types.
@@ -347,6 +383,11 @@ parser.add_schema("[car] [id?: int] [speed: int] [power: int] [price: int]")
 parser.add_schema("[data] [token] [id: int] [actual: list[str]]")
 ```
 
+For a list field, `[src []]` and `[src ""]` both produce an empty list.
+Empty or whitespace-only brackets are ignored, so `[src [1] [] [2]]` produces
+`[1, 2]`. For `list[str]`, use `[src [""]]` for a list containing one empty
+string. A nullable field with no value (`[src]`) still produces `None`.
+
 ### Custom types
 Register a converter only for types that do not have a built-in representation.
 The converter takes a string and returns the desired Python value:
@@ -364,9 +405,10 @@ assert result["event"][0]["level"] == "WARNING"
 With native acceleration, tokenization, schema matching, built-in conversion,
 and row construction remain in C. The Python converter runs only for fields
 whose declared type is `severity`; the presence of that field does not move the
-schema or the rest of the input to the Python parser. Custom values are
-collected first and converted after native parsing, so converters are not
-called twice if native parsing must retry through the compatibility path.
+schema or the rest of the input to the Python parser. Converters run in input
+order. A retry does not replay earlier rows, and an exception from a converter
+is not a request to retry the row. In strict native mode, bulk parsing defers
+custom conversions until structural parsing succeeds.
 
 Notes:
 - Register custom types before adding any schema. `add_custom_type()` raises `ValueError` if a schema already exists.

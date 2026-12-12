@@ -39,13 +39,17 @@ class _TokenError(ValueError):
 
 class lexer:
     @staticmethod
-    def tokenize(line: str, strict: bool = False) -> List[str]:
+    def tokenize(
+        line: str, strict: bool = False, keep_empty: bool = False
+    ) -> List[str]:
         if "\\" not in line and '"' not in line:
             tokens = _FLAT_TOKEN.findall(line)
             # Every bracket must belong to a flat pair. Otherwise use the
             # nesting-aware scanner, including for malformed input.
             if len(tokens) == line.count("[") == line.count("]"):
-                return [token for token in map(str.strip, tokens) if token]
+                return [
+                    token for token in map(str.strip, tokens) if token or keep_empty
+                ]
 
         result = []
         level = 0
@@ -79,7 +83,7 @@ class lexer:
                     level -= 1
                     if level == 0:
                         token = line[start:pos].strip()
-                        if token:
+                        if token or keep_empty:
                             result.append(token)
 
         if strict and level:
@@ -294,6 +298,8 @@ class SchemaBody:
             while start < len(tokens):
                 elem = tokens[start]
                 start += 1
+                if not elem:
+                    continue
                 parts = elem.split(None, 1)
                 key = parts[0] if parts else ""
                 if key.startswith('"') or "\\" in key:
@@ -369,13 +375,20 @@ class Schema:
     @staticmethod
     def split_header(tokens: List[str], start: int) -> Tuple[Optional[str], int]:
         end = start
-        while end < len(tokens) and not _WHITESPACE.search(tokens[end]):
+        while end < len(tokens) and tokens[end] and not _WHITESPACE.search(tokens[end]):
             end += 1
+        body = end
+        if body < len(tokens) and not tokens[body]:
+            while body < len(tokens) and not tokens[body]:
+                body += 1
+            if body < len(tokens) and not _WHITESPACE.search(tokens[body]):
+                # A blank between names cannot create a valid schema path.
+                return None, body
         if end == start:
-            return None, end
+            return None, body
         if end == start + 1:
-            return tokens[start], end
-        return "$".join(tokens[start:end]), end
+            return tokens[start], body
+        return "$".join(tokens[start:end]), body
 
 
 class IgnorePrefix:
@@ -398,12 +411,10 @@ class IgnorePrefix:
         if custom_types is None:
             custom_types = dict()
         for token in tokens:
-            key, value = lexer.token_split_schema(token)
-            if key == "":
-                raise ValueError(f"Invalid ignore prefix token [{token}]: empty name")
-            if not key.startswith("$"):
-                self.tokens.append((key, None))
+            if not token.startswith("$"):
+                self.tokens.append((token, None))
                 continue
+            key, value = lexer.token_split_schema(token)
             validate_name(key[1:], "ignored prefix")
             if value == "":
                 value = "str"
@@ -474,7 +485,19 @@ class parser:
     group_end: Dict[str, str]
     result: dict
 
-    def __init__(self, ignore_unknown: bool = True, use_native: bool = True):
+    def __init__(
+        self,
+        ignore_unknown: bool = True,
+        use_native: bool = True,
+        *,
+        strict_native: bool = False,
+    ):
+        if strict_native and not use_native:
+            raise ValueError("strict_native=True requires use_native=True")
+        if strict_native and _native is None:
+            raise RuntimeError("strict_native=True requires the native extension")
+        self.strict_native = strict_native
+        self.reset_fallback_stats()
         self.schema = dict()
         self.schema_prefixes = set()
         self.ignore_unknown = ignore_unknown
@@ -491,7 +514,9 @@ class parser:
 
     # New parser with the same configuration and independent result state.
     def clone(self) -> "parser":
-        result = parser(self.ignore_unknown, self.use_native)
+        result = parser(
+            self.ignore_unknown, self.use_native, strict_native=self.strict_native
+        )
         for type_name, converter in self.custom_types.items():
             result.add_custom_type(type_name, converter)
         if self.ignored_prefix is not None:
@@ -619,7 +644,21 @@ class parser:
                     target = target[part]
             target[name] = schema.data
 
+    def reset_fallback_stats(self):
+        self.fallback_count = 0
+        self._last_fallback_line = None
+        self._last_fallback_reason = None
+
+    @property
+    def fallback_stats(self) -> dict:
+        return {
+            "count": self.fallback_count,
+            "last_line": self._last_fallback_line,
+            "last_reason": self._last_fallback_reason,
+        }
+
     def _reset_results(self):
+        self.reset_fallback_stats()
         self.data = list()
         self.result = dict()
         for schema in self.schema.values():
@@ -669,22 +708,19 @@ class parser:
             )
         return self._native_backend
 
-    def _try_load_native(self, content: str) -> bool:
-        native = _native
-        if not self.use_native or native is None:
-            return False
-        try:
-            self.data = native.parse_rows(
-                self._get_native_backend(),
-                content,
-                tuple(schema.data for schema in self.schema.values()),
-            )
-        except native.NativeParseError:
-            return False
-        if self.groups:
-            for row in self.data:
-                self._update_groups(row)
-        return True
+    def _fallback_line(
+        self, line: str, line_number: Optional[int], reason: str, row_id: int
+    ) -> Optional[SbsvData]:
+        self.fallback_count += 1
+        self._last_fallback_line = line_number
+        self._last_fallback_reason = reason
+        row = self._parse_line_python(line, line_number)
+        # Bulk parsing owns the global list, but a Python row has no native
+        # schema index. Detached and incremental calls are indexed by their caller.
+        if row is not None and row_id >= 0:
+            row.id = row_id
+            self.schema[row.schema_name].data.append(row)
+        return row
 
     def _parse_line_python(
         self, line: str, line_number: Optional[int] = None
@@ -701,7 +737,7 @@ class parser:
         schema_name = None
         try:
             try:
-                tokens = lexer.tokenize(line, strict=True)
+                tokens = lexer.tokenize(line, strict=True, keep_empty=True)
             except _TokenError as error:
                 # A broken body is ignorable only for an unknown schema.
                 # An unfinished name could still complete a known sub-schema.
@@ -740,10 +776,12 @@ class parser:
         native = _native
         if self.use_native and native is not None:
             backend = self._native_backend or self._get_native_backend()
-            try:
-                return native.parse_line(backend, line, line_number or 0)
-            except native.NativeParseError:
-                pass
+            return native.parse_line(
+                backend,
+                line,
+                line_number,
+                None if self.strict_native else self._fallback_line,
+            )
         return self._parse_line_python(line, line_number)
 
     def parse_line(self, line: str, line_number: Optional[int] = None):
@@ -765,7 +803,17 @@ class parser:
 
     def loads(self, s: str) -> dict:
         self._reset_results()
-        if not self._try_load_native(s):
+        if self.use_native and _native is not None:
+            self.data = _native.parse_rows(
+                self._get_native_backend(),
+                s,
+                tuple(schema.data for schema in self.schema.values()),
+                None if self.strict_native else self._fallback_line,
+            )
+            if self.groups:
+                for row in self.data:
+                    self._update_groups(row)
+        else:
             line_start = 0
             line_number = 1
             while line_start < len(s):

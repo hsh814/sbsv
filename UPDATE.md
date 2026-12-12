@@ -1,3 +1,20 @@
+## v0.3.4
+
+### Added
+- `parser(strict_native=True)` to reject native parse errors without retrying in Python.
+- `fallback_count`, `fallback_stats`, and `reset_fallback_stats()` to track retries.
+
+### Changed
+- Retry only the rejected line in Python, preserving row order and avoiding
+  repeated custom conversions.
+- Treat a blank between schema components as an invalid path. For example,
+  `[graph] [] [node]` is skipped by default and rejected with `ignore_unknown=False`.
+
+### Fixed
+- Parse empty lists such as `[src []]` natively without falling back to Python.
+- Align Unicode whitespace, literal prefixes containing colons, numeric digit
+  separators, quoted scalar values, and floating-point range handling across backends.
+
 ## v0.3.3
 
 ### Changed
