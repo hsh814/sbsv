@@ -132,6 +132,36 @@ class TestLexer(unittest.TestCase):
                 result = parser.loads(f"[data] [value {sbsv.escape_str(value)}]\n")
                 self.assertEqual(result["data"][0]["value"], value)
 
+    def test_balanced_counts_do_not_mask_misordered_brackets(self):
+        with self.assertRaisesRegex(ValueError, "unmatched closing bracket"):
+            lexer.tokenize("[known]] [id 1[", strict=True)
+        self.assertEqual(
+            lexer.tokenize("noise [  a ] [ ] [b [c]] [tail]", strict=True),
+            ["a", "b [c]", "tail"],
+        )
+
+    def test_quoted_unbalanced_brackets_and_escaped_quotes(self):
+        for native in (False, True):
+            parser = sbsv.parser(use_native=native)
+            parser.add_schema("[data] [message: str] [id: int]")
+            for value in ("open [", "close ]", 'a "quote" ]', "slash \\ ["):
+                with self.subTest(native=native, value=value):
+                    encoded = sbsv.escape_str(value, quote=True)
+                    row = parser.parse_line_detached(
+                        f"[data] [message {encoded}] [id 7]"
+                    )
+                    self.assertEqual(row, {"message": value, "id": 7})
+
+    def test_strict_escapes_and_unmatched_bracket_positions(self):
+        value = 'λ\t]a[b]c[["x"]'
+        self.assertEqual(sbsv.escape_str(value), r"λ\t\]a[b]c\[[\"x\"]")
+        self.assertEqual(sbsv.unescape_str(sbsv.escape_str(value)), value)
+        self.assertEqual(sbsv.unescape_str(r"a\q\]b"), r"a\q]b")
+        for invalid in ('"a"b"', '"tail\\"', '"bad\\q"'):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    sbsv.unescape_str(invalid)
+
     def test_tokenize_default_is_best_effort_for_malformed_input(self):
         self.assertEqual(lexer.tokenize("[known] [id 1"), ["known"])
         self.assertEqual(lexer.tokenize('[known] [value "broken'), ["known"])

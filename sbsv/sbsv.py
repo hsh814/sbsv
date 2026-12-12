@@ -1,4 +1,3 @@
-import enum
 import heapq
 import re
 from operator import attrgetter
@@ -25,112 +24,70 @@ def validate_name(name: str, context: str):
         raise ValueError(f"Invalid {context} name '{name}': use only [A-Za-z0-9_-]")
 
 
-class TokenType(enum.Enum):
-    LEFT_BRACKET = 1
-    RIGHT_BRACKET = 2
-    COLON = 3
-    COMMA = 4
-    STRING = 5
-    NUMBER = 6
-    BOOLEAN = 7
-    NULL = 8
-    IDENTIFIER = 9
-    EOL = 10
+_FLAT_TOKEN = re.compile(r"\[([^\[\]]*)\]")
+_DELIMITER = re.compile(r'[\[\]"\\]')
+_WHITESPACE = re.compile(r"\s")
+_QUOTE_PREFIX = re.compile(r"\s*(?:\S+\s+)?")
+
+
+class _TokenError(ValueError):
+    def __init__(self, message: str, tokens: List[str], partial: Optional[str]):
+        super().__init__(message)
+        self.tokens = tokens
+        self.partial = partial
 
 
 class lexer:
-    def __init__(self):
-        pass
-
-    @staticmethod
-    def update_token(result: List[str], current: List[str]):
-        token = "".join(current).strip()
-        if token:
-            result.append(token)
-
-    @staticmethod
-    def can_start_quote(current: List[str], nonspace_count: int) -> bool:
-        if nonspace_count == 0:
-            return True
-        return bool(current) and current[-1].isspace() and nonspace_count == 1
-
     @staticmethod
     def tokenize(line: str, strict: bool = False) -> List[str]:
-        result: List[str] = []
+        if "\\" not in line and '"' not in line:
+            tokens = _FLAT_TOKEN.findall(line)
+            # Every bracket must belong to a flat pair. Otherwise use the
+            # nesting-aware scanner, including for malformed input.
+            if len(tokens) == line.count("[") == line.count("]"):
+                return [token for token in map(str.strip, tokens) if token]
+
+        result = []
         level = 0
-        current: List[str] = []
-        escape = False
+        start = 0
+        escaped = -1
         quote = False
-        nonspace_count = 0
-
-        for char in line:
-            if escape:
-                escape = False
-                if level > 0:
-                    current.append("\\")
-                    current.append(char)
-                    if not char.isspace():
-                        nonspace_count += 1
+        for match in _DELIMITER.finditer(line):
+            pos = match.start()
+            if pos == escaped:
                 continue
-
-            if char == "\\" and level > 0:
-                escape = True
-                continue
-
-            if (
-                char == '"'
-                and level > 0
-                and (quote or lexer.can_start_quote(current, nonspace_count))
-            ):
-                quote = not quote
-                current.append(char)
-                nonspace_count += 1
-                continue
-
-            if char == "[" and not quote:
-                level += 1
-                if level == 1:
-                    if current:
-                        lexer.update_token(result, current)
-                    current = []
-                    nonspace_count = 0
-                    continue
-            elif char == "]" and not quote:
-                level -= 1
-                if level < 0:
+            char = match[0]
+            if char == "\\":
+                if level:
+                    escaped = pos + 1
+            elif char == '"':
+                # Only a whole token or the first value after a key may
+                # start a quoted string. Quotes in unquoted prose are literal.
+                if level and (quote or _QUOTE_PREFIX.fullmatch(line, start, pos)):
+                    quote = not quote
+            elif not quote:
+                if char == "[":
+                    if level == 0:
+                        start = pos + 1
+                    level += 1
+                elif level == 0:
                     if strict:
-                        raise ValueError("Invalid data: unmatched closing bracket")
-                    level = 0
-                    continue
-                if level == 0:
-                    lexer.update_token(result, current)
-                    current = []
-                    nonspace_count = 0
-                    continue
+                        raise _TokenError(
+                            "Invalid data: unmatched closing bracket", result, None
+                        )
+                else:
+                    level -= 1
+                    if level == 0:
+                        token = line[start:pos].strip()
+                        if token:
+                            result.append(token)
 
-            if level > 0:
-                current.append(char)
-                if not char.isspace():
-                    nonspace_count += 1
-
-        if escape and level > 0:
-            current.append("\\")
-            nonspace_count += 1
-        if strict and quote:
-            raise ValueError("Invalid data: unterminated quoted string")
-        if strict and level > 0:
-            raise ValueError("Invalid data: unterminated bracket")
-        if strict and level < 0:
-            raise ValueError("Invalid data: unmatched closing bracket")
+        if strict and level:
+            detail = "quoted string" if quote else "bracket"
+            raise _TokenError(
+                f"Invalid data: unterminated {detail}", result, line[start:].strip()
+            )
         return result
-
-    @staticmethod
-    def token_key_and_has_value(token: str) -> Tuple[str, bool]:
-        stripped = token.strip()
-        if stripped == "":
-            return "", False
-        parts = stripped.split(None, maxsplit=1)
-        return parts[0], len(parts) > 1
 
     @staticmethod
     def token_split(token: str, delimiter: Optional[str]) -> Tuple[str, str]:
@@ -162,7 +119,8 @@ class SbsvData(dict):
         data: Optional[Dict[str, Any]] = None,
         id: int = -1,
     ):
-        super().__init__(data or {})
+        if data:
+            self.update(data)
         self.schema_name = schema_name
         self.id = id
 
@@ -196,7 +154,6 @@ class SbsvDataType:
     nullable: bool
     converter: Callable[[str], Any]
     is_list: bool
-    sub_type: List["SbsvDataType"]
 
     def __init__(
         self,
@@ -217,9 +174,15 @@ class SbsvDataType:
             validate_name(name_with_tag, "schema field")
             self.name = name_with_tag
         self.type = type
-        self.is_list = SbsvDataType.list_sub_type(type) is not None
-        self.converter = self.add_converter(type, custom_types or dict())
-        self.sub_type = list()
+        sub_type = self.list_sub_type(type)
+        self.is_list = sub_type is not None
+        if sub_type is None:
+            self.converter = self.add_converter(type, custom_types or {})
+        else:
+            convert = SbsvDataType(sub_type, sub_type, custom_types).convert
+            self.converter = lambda x: [
+                convert(v) for v in lexer.tokenize(x, strict=True)
+            ]
 
     @staticmethod
     def to_bool(value: str) -> bool:
@@ -263,13 +226,6 @@ class SbsvDataType:
             return SbsvDataType.to_null
         if type == "hex":
             return lambda value: int(value, 16)
-        # Complex types
-        sub_type = SbsvDataType.list_sub_type(type)
-        if sub_type is not None:
-            sub_converter = SbsvDataType(sub_type, sub_type, custom_types)
-            return lambda x: [
-                sub_converter.convert(v) for v in lexer.tokenize(x, strict=True)
-            ]
         # Custom types
         if type in custom_types:
             return custom_types[type]
@@ -279,18 +235,9 @@ class SbsvDataType:
     def convert(self, value: str) -> Any:
         if value == "" and self.nullable:
             return None
-        if not self.is_list:
+        if not self.is_list and (value.startswith('"') or "\\" in value):
             value = unescape_str(value)
         return self.converter(value)
-
-    def key(self) -> str:
-        return self.name_with_tag
-
-    def check_nullable(self) -> bool:
-        return self.nullable
-
-    def check_name(self, name: str) -> bool:
-        return self.name == name
 
 
 class SchemaBody:
@@ -303,11 +250,6 @@ class SchemaBody:
         tokens: Optional[List[str]] = None,
         custom_types: Optional[Dict[str, Callable[[str], Any]]] = None,
     ):
-        if schema_body is None and tokens is None:
-            raise ValueError("schema_body or tokens is required")
-        self.schema = list()
-        if custom_types is None:
-            custom_types = dict()
         if tokens is None:
             if schema_body is None:
                 raise ValueError("schema_body or tokens is required")
@@ -315,8 +257,9 @@ class SchemaBody:
         self.original = (
             schema_body if schema_body is not None else SchemaBody.format_tokens(tokens)
         )
-        for token in tokens:
-            self.schema.append(self.parse_schema_token(token, custom_types))
+        if custom_types is None:
+            custom_types = {}
+        self.schema = [self.parse_schema_token(token, custom_types) for token in tokens]
 
     @staticmethod
     def format_tokens(tokens: List[str]) -> str:
@@ -334,46 +277,50 @@ class SchemaBody:
         return SbsvDataType(key, value, custom_types)
 
     def parse(self, tokens: List[str]) -> Dict[str, Any]:
-        result = dict()
-        if len(tokens) < len(self.schema):
+        result = {}
+        self.parse_into(tokens, 0, result)
+        return result
+
+    def parse_into(self, tokens: List[str], offset: int, result: Dict[str, Any]):
+        if len(tokens) - offset < len(self.schema):
             raise ValueError(
                 "Invalid data: expected at least "
-                f"{len(self.schema)} fields, got {len(tokens)} "
-                f"in {SchemaBody.format_tokens(tokens)}"
+                f"{len(self.schema)} fields, got {len(tokens) - offset} "
+                f"in {self.format_tokens(tokens[offset:])}"
             )
 
-        start = 0
-        for schema_type in self.schema:
-            done = False
+        start = offset
+        for field in self.schema:
             while start < len(tokens):
                 elem = tokens[start]
                 start += 1
-                key, value = lexer.token_split_default(elem)
-                if key == "":
+                parts = elem.split(None, 1)
+                key = parts[0] if parts else ""
+                if key.startswith('"') or "\\" in key:
+                    key = unescape_str(key)
+                if not key:
                     raise ValueError(f"Invalid data token [{elem}]: empty name")
-                if schema_type.name != key:
+                if field.name != key:
                     continue
-                if value == "" and not schema_type.nullable:
+                value = parts[1].strip() if len(parts) > 1 else ""
+                if not value and not field.nullable:
                     raise ValueError(
                         f"Invalid data token [{elem}]: empty value for "
-                        f"non-nullable key '{schema_type.name}'"
+                        f"non-nullable key '{field.name}'"
                     )
                 try:
-                    result[schema_type.name_with_tag] = schema_type.convert(value)
+                    result[field.name_with_tag] = field.convert(value)
                 except Exception as e:
                     raise ValueError(
-                        f"Invalid value for key '{schema_type.name}' "
-                        f"as type '{schema_type.type}': {value!r}"
+                        f"Invalid value for key '{field.name}' "
+                        f"as type '{field.type}': {value!r}"
                     ) from e
-                done = True
                 break
-            if not done:
+            else:
                 raise ValueError(
-                    f"Invalid data: missing key '{schema_type.name}' "
-                    f"in {SchemaBody.format_tokens(tokens)}"
+                    f"Invalid data: missing key '{field.name}' "
+                    f"in {self.format_tokens(tokens[offset:])}"
                 )
-
-        return result
 
 
 class Schema:
@@ -389,33 +336,27 @@ class Schema:
         custom_types: Optional[Dict[str, Callable[[str], Any]]] = None,
     ):
         self.original = s
-        self.name = ""
-        self.schema = list()
-        self.data = list()
+        self.data = []
         tokens = lexer.tokenize(s, strict=True)
         if len(tokens) == 0:
             raise ValueError(f"Invalid schema {s}: too short")
-        self.name = tokens[0]
-        validate_name(self.name, "schema")
-        body_tokens = list()
-        body_started = False
-        for i in range(1, len(tokens)):
-            token = tokens[i]
-            key, value = lexer.token_split_default(token)
-            if key == "":
-                raise ValueError(f"Invalid schema token [{token}]: empty name")
+        validate_name(tokens[0], "schema")
+        parts = [tokens[0]]
+        while len(parts) < len(tokens):
+            token = tokens[len(parts)]
             if ":" in token:
-                body_started = True
-                body_tokens.append(token)
-                continue
-            if not body_started and value == "":
-                validate_name(key, "sub-schema")
-                self.name = f"{self.name}${key}"
-                continue
-            raise ValueError(f"Invalid schema token [{token}]: missing type annotation")
-        self.body = SchemaBody(tokens=body_tokens, custom_types=custom_types)
+                break
+            key, value = lexer.token_split_default(token)
+            if value:
+                raise ValueError(
+                    f"Invalid schema token [{token}]: missing type annotation"
+                )
+            validate_name(key, "sub-schema")
+            parts.append(key)
+        self.name = "$".join(parts)
+        self.body = SchemaBody(tokens=tokens[len(parts) :], custom_types=custom_types)
         self.schema = self.body.schema
-        if len(self.schema) > 0 and self.schema[0].check_nullable():
+        if self.schema and self.schema[0].nullable:
             raise ValueError(
                 f"Invalid schema {s}: first body field "
                 f"'{self.schema[0].name_with_tag}' cannot be nullable"
@@ -426,31 +367,15 @@ class Schema:
         return s.startswith("[") and s.endswith("]")
 
     @staticmethod
-    def preprocess(line: str) -> Tuple[Optional[str], List[str]]:
-        tokens = lexer.tokenize(line, strict=True)
-        return Schema.extract_schema_and_body_tokens(tokens)
-
-    @staticmethod
-    def extract_schema_and_body_tokens(
-        tokens: List[str],
-    ) -> Tuple[Optional[str], List[str]]:
-        parts = []
-        for i, token in enumerate(tokens):
-            key, has_value = lexer.token_key_and_has_value(token)
-            if not key or has_value:
-                # Once the body starts, subsequent tokens cannot be schema names.
-                return "$".join(parts) if parts else None, tokens[i:]
-            parts.append(key)
-        return "$".join(parts) if parts else None, []
-
-    def parse(self, tokens: List[str]) -> Dict[str, Any]:
-        return self.body.parse(tokens)
-
-    def get_data(self) -> List[SbsvData]:
-        return self.data
-
-    def append_data(self, data: SbsvData):
-        self.data.append(data)
+    def split_header(tokens: List[str], start: int) -> Tuple[Optional[str], int]:
+        end = start
+        while end < len(tokens) and not _WHITESPACE.search(tokens[end]):
+            end += 1
+        if end == start:
+            return None, end
+        if end == start + 1:
+            return tokens[start], end
+        return "$".join(tokens[start:end]), end
 
 
 class IgnorePrefix:
@@ -487,16 +412,14 @@ class IgnorePrefix:
             schema_type.name = key
             self.tokens.append((key, schema_type))
 
-    def parse_tokens(self, tokens: List[str]) -> Tuple[List[str], Dict[str, Any]]:
+    def parse_into(self, tokens: List[str], row: SbsvData):
         if len(tokens) < len(self.tokens):
             raise ValueError(
                 "Invalid data: expected at least "
                 f"{len(self.tokens)} ignored prefix fields, got {len(tokens)} "
                 f"in {SchemaBody.format_tokens(tokens)}"
             )
-        ignored = dict()
-        for i in range(len(self.tokens)):
-            expected, schema_type = self.tokens[i]
+        for i, (expected, schema_type) in enumerate(self.tokens):
             actual = tokens[i]
             if schema_type is None:
                 if actual != expected:
@@ -507,13 +430,12 @@ class IgnorePrefix:
                 continue
             if self.save_ignored:
                 try:
-                    ignored[schema_type.key()] = schema_type.convert(actual)
+                    row[expected] = schema_type.convert(actual)
                 except Exception as e:
                     raise ValueError(
                         f"Invalid ignored prefix value for key '{schema_type.name}' "
                         f"as type '{schema_type.type}': {actual!r}"
                     ) from e
-        return tokens[len(self.tokens) :], ignored
 
 
 class body_parser:
@@ -525,7 +447,7 @@ class body_parser:
         schema_body: str,
         custom_types: Optional[Dict[str, Callable[[str], Any]]] = None,
     ):
-        self.custom_types = dict(custom_types or dict())
+        self.custom_types = custom_types.copy() if custom_types else {}
         self.body = SchemaBody(schema_body, custom_types=self.custom_types)
 
     def loads(self, s: str) -> Dict[str, Any]:
@@ -608,161 +530,39 @@ class parser:
     def match_schema(
         self, name: Optional[str], line_number: Optional[int] = None
     ) -> Optional[Schema]:
-        if name not in self.schema:
-            if self.ignore_unknown:
-                return None
+        schema = self.schema.get(name) if name is not None else None
+        if schema is None and not self.ignore_unknown:
             schema_name = name if name is not None else "<missing>"
             raise ValueError(f"Unknown schema '{schema_name}'")
-        return self.schema[name]
-
-    @staticmethod
-    def _token_has_value(token: str) -> bool:
-        return lexer.token_key_and_has_value(token)[1]
-
-    def _schema_name_may_match(
-        self, schema_name: Optional[str], ambiguous_sub_schema: bool
-    ) -> bool:
-        if schema_name is None:
-            return False
-        if schema_name in self.schema:
-            return True
-        if not ambiguous_sub_schema:
-            return False
-        return schema_name in self.schema_prefixes
-
-    def _has_unknown_schema_root(self, line: str) -> bool:
-        if self.ignored_prefix is not None:
-            return False
-        start = 0
-        line_length = len(line)
-        while start < line_length and line[start].isspace():
-            start += 1
-        if start == line_length or line[start] != "[":
-            return False
-        end = line.find("]", start + 1)
-        if end < 0:
-            return False
-        key, has_value = lexer.token_key_and_has_value(line[start + 1 : end])
-        return key == "" or has_value or key not in self.schema_roots
-
-    def _extract_schema_name_fast(self, line: str) -> Tuple[Optional[str], bool, bool]:
-        ignored = self.ignored_prefix
-        ignored_prefix_len = 0 if ignored is None else len(ignored.tokens)
-
-        token_index = 0
-        schema_parts: List[str] = []
-        level = 0
-        current: List[str] = []
-        escape = False
-        quote = False
-        nonspace_count = 0
-
-        for char in line:
-            if escape:
-                escape = False
-                if level > 0:
-                    current.append("\\")
-                    current.append(char)
-                    if not char.isspace():
-                        nonspace_count += 1
-                continue
-
-            if char == "\\" and level > 0:
-                escape = True
-                continue
-
-            if (
-                char == '"'
-                and level > 0
-                and (quote or lexer.can_start_quote(current, nonspace_count))
-            ):
-                quote = not quote
-                current.append(char)
-                nonspace_count += 1
-                continue
-
-            if char == "[" and not quote:
-                level += 1
-                if level == 1:
-                    current = []
-                    nonspace_count = 0
-                    continue
-            elif char == "]" and not quote:
-                level -= 1
-                if level == 0:
-                    token = "".join(current).strip()
-                    current = []
-                    nonspace_count = 0
-                    if not token:
-                        continue
-                    if token_index < ignored_prefix_len:
-                        assert ignored is not None
-                        expected, schema_type = ignored.tokens[token_index]
-                        if schema_type is None and token != expected:
-                            return None, False, False
-                        token_index += 1
-                        continue
-                    key, has_value = lexer.token_key_and_has_value(token)
-                    if has_value:
-                        return (
-                            "$".join(schema_parts) if schema_parts else None,
-                            False,
-                            True,
-                        )
-                    schema_parts.append(key)
-                    token_index += 1
-                    continue
-                if level < 0:
-                    return (
-                        "$".join(schema_parts) if schema_parts else None,
-                        False,
-                        True,
-                    )
-
-            if level > 0:
-                current.append(char)
-                if not char.isspace():
-                    nonspace_count += 1
-
-        if level > 0 or quote:
-            token = "".join(current).strip()
-            if token_index < ignored_prefix_len:
-                return None, False, False
-            ambiguous_sub_schema = not token or not parser._token_has_value(token)
-            return (
-                "$".join(schema_parts) if schema_parts else None,
-                ambiguous_sub_schema,
-                True,
-            )
-        return "$".join(schema_parts) if schema_parts else None, False, True
+        return schema
 
     def _raise_if_schema_exists(self, method_name: str):
-        if len(self.schema) > 0:
+        if self.schema:
             raise ValueError(f"{method_name}() must be called before add_schema()")
-
-    def _raise_if_schema_conflicts(self, schema_name: Optional[str]):
-        if schema_name is None:
-            raise ValueError("Schema name cannot be None")
-        if schema_name in self.schema:
-            raise ValueError(f"Schema '{schema_name}' already exists")
-        new_parts = schema_name.split("$")
-        for existing_name in self.schema:
-            existing_parts = existing_name.split("$")
-            min_len = min(len(new_parts), len(existing_parts))
-            if new_parts[:min_len] == existing_parts[:min_len]:
-                raise ValueError(
-                    f"Schema '{schema_name}' conflicts with existing schema "
-                    f"'{existing_name}'"
-                )
 
     def add_schema(self, schema: str):
         sc = Schema(schema, custom_types=self.custom_types)
-        self._raise_if_schema_conflicts(sc.name)
-        self.schema[sc.name] = sc
-        parts = sc.name.split("$")
-        self.schema_roots.add(sc.name.split("$", 1)[0])
-        for i in range(1, len(parts)):
-            self.schema_prefixes.add("$".join(parts[:i]))
+        name = sc.name
+        if name in self.schema:
+            raise ValueError(f"Schema '{name}' already exists")
+        # A conflict is either a registered ancestor or a registered descendant.
+        # Look up ancestors by component, not by comparing every pair of names.
+        parts = name.split("$")
+        prefixes = ["$".join(parts[:i]) for i in range(1, len(parts))]
+        for prefix in prefixes:
+            if prefix in self.schema:
+                raise ValueError(
+                    f"Schema '{name}' conflicts with existing schema '{prefix}'"
+                )
+        if name in self.schema_prefixes:
+            existing = next(k for k in self.schema if k.startswith(name + "$"))
+            raise ValueError(
+                f"Schema '{name}' conflicts with existing schema '{existing}'"
+            )
+
+        self.schema[name] = sc
+        self.schema_roots.add(parts[0])
+        self.schema_prefixes.update(prefixes)
         self._native_backend = None
         return self
 
@@ -798,42 +598,26 @@ class parser:
         self.group_end[end_schema] = group_name
 
     def get_group_index(self, group_name: str) -> List[Tuple[int, int]]:
-        result = list()
-        for start, end in self.groups[group_name][2]:
-            result.append((start, end))
-        return result
+        return self.groups[group_name][2].copy()
 
     def iter_group(self, group_name: str):
-        start_schema, end_schema, indices = self.groups[group_name]
-        for start, end in indices:
+        for start, end in self.groups[group_name][2]:
             yield self.data[start : end + 1]
 
     def post_process(self):
-        # 1. Post process groups
-        for group in self.groups.values():
-            start_schema, end_schema, indices = group
-            if (
-                start_schema.name in self.group_start
-                and self.group_start[start_schema.name] >= 0
-            ):
-                group[2].append(
-                    (self.group_start[start_schema.name], len(self.data) - 1)
-                )
-        # 2. Post process schema
-        for key in self.schema:
-            if "$" in key:
-                tokens = key.split("$")
-                tmp_root = self.result
-                final_token = tokens[-1]
-                for i in range(len(tokens)):
-                    if i == len(tokens) - 1:
-                        break
-                    if tokens[i] not in tmp_root:
-                        tmp_root[tokens[i]] = dict()
-                    tmp_root = tmp_root[tokens[i]]
-                tmp_root[final_token] = self.schema[key].get_data()
-            else:
-                self.result[key] = self.schema[key].get_data()
+        for start_schema, _, indices in self.groups.values():
+            start = self.group_start[start_schema.name]
+            if start >= 0:
+                indices.append((start, len(self.data) - 1))
+        for name, schema in self.schema.items():
+            target = self.result
+            if "$" in name:
+                *path, name = name.split("$")
+                for part in path:
+                    if part not in target:
+                        target[part] = {}
+                    target = target[part]
+            target[name] = schema.data
 
     def _reset_results(self):
         self.data = list()
@@ -846,26 +630,23 @@ class parser:
             self.group_start[schema_name] = -1
 
     def append_row_to_data(self, sbsv_data: SbsvData):
-        cur_id = self.get_global_id()
-        sbsv_data.set_id(cur_id)
-        schema = self.schema[sbsv_data.schema_name]
-        schema.append_data(sbsv_data)
+        sbsv_data.id = len(self.data)
         self.data.append(sbsv_data)
-        if schema.name in self.group_end:
-            group_name = self.group_end[schema.name]
-            group = self.groups[group_name]
-            start_schema = group[0].name
-            start_index = self.group_start[start_schema]
-            if start_index >= 0:
-                if start_schema == schema.name:
-                    group[2].append((start_index, cur_id - 1))
-                else:
-                    group[2].append((start_index, cur_id))
-                self.group_start[start_schema] = -1
-        if schema.name in self.group_start:
-            if self.group_start[schema.name] < 0:
-                # Else, it did not meet the end schema
-                self.group_start[schema.name] = cur_id
+        self.schema[sbsv_data.schema_name].data.append(sbsv_data)
+        if self.groups:
+            self._update_groups(sbsv_data)
+
+    def _update_groups(self, row: SbsvData):
+        name = row.schema_name
+        if name in self.group_end:
+            start_schema, _, indices = self.groups[self.group_end[name]]
+            start = self.group_start[start_schema.name]
+            if start >= 0:
+                end = row.id - 1 if start_schema.name == name else row.id
+                indices.append((start, end))
+                self.group_start[start_schema.name] = -1
+        if self.group_start.get(name) == -1:
+            self.group_start[name] = row.id
 
     def _can_use_native(self, content: Optional[str] = None) -> bool:
         if not self.use_native or _native is None:
@@ -901,45 +682,57 @@ class parser:
             rows = native.parse_rows(self._get_native_backend(), content)
         except native.NativeParseError:
             return False
+        # The extension already assigns global IDs and returns rows in order.
+        self.data = rows
         for row in rows:
-            self.append_row_to_data(row)
+            self.schema[row.schema_name].data.append(row)
+            if self.groups:
+                self._update_groups(row)
         return True
 
     def _parse_line_python(
         self, line: str, line_number: Optional[int] = None
     ) -> Optional[SbsvData]:
         line = line.strip()
-        if len(line) == 0 or line.startswith("#"):
+        if not line or line[0] == "#":
             return None
+        ignored = self.ignored_prefix
+        offset = len(ignored.tokens) if ignored else 0
+        if self.ignore_unknown and not ignored and line[0] == "[":
+            end = line.find("]", 1)
+            if end >= 0 and line[1:end].strip() not in self.schema_roots:
+                return None
         schema_name = None
         try:
-            if self.ignore_unknown:
-                if self._has_unknown_schema_root(line):
+            try:
+                tokens = lexer.tokenize(line, strict=True)
+            except _TokenError as error:
+                # A broken body is ignorable only for an unknown schema.
+                # An unfinished name could still complete a known sub-schema.
+                tokens = error.tokens
+                schema_name, body = Schema.split_header(tokens, offset)
+                if (
+                    self.ignore_unknown
+                    and offset <= len(tokens)
+                    and schema_name not in self.schema
+                    and not (
+                        body == len(tokens)
+                        and error.partial is not None
+                        and not _WHITESPACE.search(error.partial)
+                        and schema_name in self.schema_prefixes
+                    )
+                ):
                     return None
-                if self.ignored_prefix is not None:
-                    (
-                        schema_name,
-                        ambiguous_sub_schema,
-                        reliable_schema_name,
-                    ) = self._extract_schema_name_fast(line)
-                    if reliable_schema_name and not self._schema_name_may_match(
-                        schema_name, ambiguous_sub_schema
-                    ):
-                        return None
-            tokens = lexer.tokenize(line, strict=True)
-            ignored = dict()
-            if self.ignored_prefix is not None:
-                tokens, ignored = self.ignored_prefix.parse_tokens(tokens)
-            schema_name, tokens = Schema.extract_schema_and_body_tokens(tokens)
+                raise
+            schema_name, body = Schema.split_header(tokens, offset)
             sc = self.match_schema(schema_name, line_number)
             if sc is None:
                 return None
-            row = sc.parse(tokens)
-            if len(ignored) > 0:
-                saved_row = ignored.copy()
-                saved_row.update(row)
-                row = saved_row
-            return SbsvData(sc.name, row, -1)
+            row = SbsvData(sc.name)
+            if ignored:
+                ignored.parse_into(tokens, row)
+            sc.body.parse_into(tokens, body, row)
+            return row
         except ValueError as e:
             raise ValueError(
                 parser._build_parse_error_message(e, line_number, schema_name, line)
@@ -951,15 +744,11 @@ class parser:
         native = _native
         if native is not None and self._can_use_native(line):
             try:
-                parsed = native.parse_line(
+                return native.parse_line(
                     self._get_native_backend(), line, line_number or 0
                 )
             except native.NativeParseError:
                 pass
-            else:
-                if parsed is None:
-                    return None
-                return parsed
         return self._parse_line_python(line, line_number)
 
     def parse_line(self, line: str, line_number: Optional[int] = None):
@@ -984,13 +773,10 @@ class parser:
         if not self._try_load_native(s):
             line_start = 0
             line_number = 1
-            while True:
+            while line_start < len(s):
                 line_end = s.find("\n", line_start)
                 if line_end < 0:
-                    row = self._parse_line_python(s[line_start:], line_number)
-                    if row is not None:
-                        self.append_row_to_data(row)
-                    break
+                    line_end = len(s)
                 row = self._parse_line_python(s[line_start:line_end], line_number)
                 if row is not None:
                     self.append_row_to_data(row)
@@ -1023,6 +809,11 @@ class parser:
             return []
         if len(rows) == 1:
             return rows[0].copy()
+        # Repeated selectors must repeat their rows, even if their combined
+        # length happens to equal the length of the global list.
+        covers_all = sum(map(len, rows)) == len(self.data)
+        if covers_all and len(set(map(id, rows))) == len(rows):
+            return self.data.copy()
         return list(heapq.merge(*rows, key=attrgetter("id")))
 
     def get_result_by_index(

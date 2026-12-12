@@ -1,14 +1,13 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
-#include "sbsv.h"
+#include "sbsv_internal.h"
 
 #include <string.h>
 
 #define NATIVE_PARSER_CAPSULE "sbsv._native.Parser"
 
 typedef struct {
-    const char* c_schema_name;
     PyObject* schema_name;
     PyObject** field_names;
     size_t field_count;
@@ -20,11 +19,12 @@ typedef struct {
     PyObject* row_type;
     native_schema_cache* schema_caches;
     size_t schema_cache_count;
-    size_t schema_cache_capacity;
 } native_parser;
+
 typedef struct {
     PyObject* converter;
-    char* input;
+    size_t length;
+    char input[];
 } native_custom_value;
 
 
@@ -56,32 +56,14 @@ static int unicode_as_c_string(
     return 1;
 }
 
-static void set_status_error(sbsv_status status, const sbsv_parser* parser) {
+static void set_status_error(sbsv_status status, const sbsv_parser* parser, PyObject* exception) {
     const char* detail;
-
-    if (status == SBSV_ERR_ALLOC) {
-        PyErr_NoMemory();
-        return;
-    }
-    detail = parser == NULL ? NULL : sbsv_parser_last_error(parser);
-    if (detail == NULL) {
-        detail = sbsv_status_str(status);
-    }
-    PyErr_SetString(PyExc_ValueError, detail);
-}
-
-static void set_native_parse_error(sbsv_status status, const sbsv_parser* parser) {
-    const char* detail;
-
     if (status == SBSV_ERR_ALLOC) {
         PyErr_NoMemory();
         return;
     }
     detail = sbsv_parser_last_error(parser);
-    if (detail == NULL) {
-        detail = sbsv_status_str(status);
-    }
-    PyErr_SetString(NativeParseError, detail);
+    PyErr_SetString(exception, detail == NULL ? sbsv_status_str(status) : detail);
 }
 
 static PyObject* value_to_python(const sbsv_value* value) {
@@ -131,7 +113,7 @@ static PyObject* value_to_python(const sbsv_value* value) {
             }
             input_object = PyUnicode_DecodeUTF8(
                 custom->input,
-                (Py_ssize_t)strlen(custom->input),
+                (Py_ssize_t)custom->length,
                 "strict"
             );
             if (input_object == NULL) {
@@ -166,73 +148,44 @@ static void native_parser_clear_schema_caches(native_parser* state) {
         PyMem_Free(cache->field_names);
     }
     PyMem_Free(state->schema_caches);
-    state->schema_caches = NULL;
-    state->schema_cache_count = 0;
-    state->schema_cache_capacity = 0;
 }
 
 static native_schema_cache* native_parser_get_schema_cache(
     native_parser* state,
     const sbsv_row* row
 ) {
-    native_schema_cache* cache;
+    native_schema_cache* cache = &state->schema_caches[sbsv_row_schema_index(row)];
     size_t i;
 
-    for (i = 0; i < state->schema_cache_count; ++i) {
-        if (state->schema_caches[i].c_schema_name == row->schema_name) {
-            return &state->schema_caches[i];
-        }
+    if (cache->schema_name != NULL) {
+        return cache;
     }
-    if (state->schema_cache_count == state->schema_cache_capacity) {
-        size_t next_capacity = state->schema_cache_capacity == 0
-            ? 4
-            : state->schema_cache_capacity * 2;
-        native_schema_cache* grown = (native_schema_cache*)PyMem_Realloc(
-            state->schema_caches,
-            next_capacity * sizeof(native_schema_cache)
-        );
-        if (grown == NULL) {
-            PyErr_NoMemory();
-            return NULL;
-        }
-        state->schema_caches = grown;
-        state->schema_cache_capacity = next_capacity;
-    }
-
-    cache = &state->schema_caches[state->schema_cache_count];
-    memset(cache, 0, sizeof(*cache));
-    cache->c_schema_name = row->schema_name;
     cache->schema_name = PyUnicode_InternFromString(row->schema_name);
     if (cache->schema_name == NULL) {
         return NULL;
     }
-    cache->field_names = (PyObject**)PyMem_Calloc(
-        row->field_count,
-        sizeof(PyObject*)
-    );
-    if (row->field_count > 0 && cache->field_names == NULL) {
-        Py_DECREF(cache->schema_name);
-        cache->schema_name = NULL;
-        PyErr_NoMemory();
-        return NULL;
-    }
-    cache->field_count = row->field_count;
-    for (i = 0; i < row->field_count; ++i) {
-        cache->field_names[i] = PyUnicode_InternFromString(
-            row->fields[i].name_with_tag
-        );
-        if (cache->field_names[i] == NULL) {
-            size_t field_index;
-            for (field_index = 0; field_index < i; ++field_index) {
-                Py_DECREF(cache->field_names[field_index]);
-            }
-            PyMem_Free(cache->field_names);
-            Py_DECREF(cache->schema_name);
-            memset(cache, 0, sizeof(*cache));
+    if (row->field_count != 0) {
+        cache->field_names = (PyObject**)PyMem_Calloc(row->field_count, sizeof(PyObject*));
+        if (cache->field_names == NULL) {
+            Py_CLEAR(cache->schema_name);
+            PyErr_NoMemory();
             return NULL;
         }
     }
-    state->schema_cache_count += 1;
+    for (i = 0; i < row->field_count; ++i) {
+        cache->field_names[i] = PyUnicode_InternFromString(row->fields[i].name_with_tag);
+        if (cache->field_names[i] == NULL) {
+            while (i > 0) {
+                --i;
+                Py_DECREF(cache->field_names[i]);
+            }
+            PyMem_Free(cache->field_names);
+            cache->field_names = NULL;
+            Py_CLEAR(cache->schema_name);
+            return NULL;
+        }
+    }
+    cache->field_count = row->field_count;
     return cache;
 }
 
@@ -245,13 +198,12 @@ static PyObject* row_to_python(native_parser* state, const sbsv_row* row) {
     if (cache == NULL) {
         return NULL;
     }
-    result = PyObject_CallFunction(
-        state->row_type,
-        "OOn",
-        cache->schema_name,
-        Py_None,
-        (Py_ssize_t)-1
-    );
+    PyObject* id = PyLong_FromSsize_t(row->id == (size_t)-1 ? -1 : (Py_ssize_t)row->id);
+    if (id == NULL) {
+        return NULL;
+    }
+    result = PyObject_CallFunctionObjArgs(state->row_type, cache->schema_name, Py_None, id, NULL);
+    Py_DECREF(id);
     if (result == NULL) {
         return NULL;
     }
@@ -279,12 +231,7 @@ static PyObject* row_to_python(native_parser* state, const sbsv_row* row) {
 }
 
 static void native_custom_value_free(void* ptr) {
-    native_custom_value* custom = (native_custom_value*)ptr;
-    if (custom == NULL) {
-        return;
-    }
-    PyMem_RawFree(custom->input);
-    PyMem_RawFree(custom);
+    PyMem_RawFree(ptr);
 }
 
 static sbsv_status python_custom_type(
@@ -295,15 +242,11 @@ static sbsv_status python_custom_type(
     native_custom_value* custom;
     size_t input_length = strlen(input);
 
-    custom = (native_custom_value*)PyMem_RawMalloc(sizeof(native_custom_value));
+    custom = (native_custom_value*)PyMem_RawMalloc(sizeof(*custom) + input_length + 1);
     if (custom == NULL) {
         return SBSV_ERR_ALLOC;
     }
-    custom->input = (char*)PyMem_RawMalloc(input_length + 1);
-    if (custom->input == NULL) {
-        PyMem_RawFree(custom);
-        return SBSV_ERR_ALLOC;
-    }
+    custom->length = input_length;
     memcpy(custom->input, input, input_length + 1);
     custom->converter = (PyObject*)user_data;
     return sbsv_value_set_custom_ptr(
@@ -427,7 +370,7 @@ static PyObject* native_compile_parser(PyObject* self, PyObject* args, PyObject*
                 converter
             );
             if (status != SBSV_OK) {
-                set_status_error(status, state->parser);
+                set_status_error(status, state->parser, PyExc_ValueError);
                 goto fail;
             }
         }
@@ -446,7 +389,7 @@ static PyObject* native_compile_parser(PyObject* self, PyObject* args, PyObject*
         (void)prefix_length;
         status = sbsv_parser_ignore_prefix(state->parser, prefix, save_ignored);
         if (status != SBSV_OK) {
-            set_status_error(status, state->parser);
+            set_status_error(status, state->parser, PyExc_ValueError);
             goto fail;
         }
     }
@@ -461,7 +404,17 @@ static PyObject* native_compile_parser(PyObject* self, PyObject* args, PyObject*
         (void)schema_length;
         status = sbsv_parser_add_schema(state->parser, schema);
         if (status != SBSV_OK) {
-            set_status_error(status, state->parser);
+            set_status_error(status, state->parser, PyExc_ValueError);
+            goto fail;
+        }
+    }
+    state->schema_cache_count = (size_t)PySequence_Fast_GET_SIZE(schemas);
+    if (state->schema_cache_count != 0) {
+        state->schema_caches = (native_schema_cache*)PyMem_Calloc(
+            state->schema_cache_count, sizeof(native_schema_cache)
+        );
+        if (state->schema_caches == NULL) {
+            PyErr_NoMemory();
             goto fail;
         }
     }
@@ -474,6 +427,7 @@ static PyObject* native_compile_parser(PyObject* self, PyObject* args, PyObject*
             native_parser_capsule_free
         );
         if (capsule == NULL) {
+            PyMem_Free(state->schema_caches);
             sbsv_parser_free(state->parser);
             Py_DECREF(state->custom_types);
             Py_DECREF(state->row_type);
@@ -519,18 +473,19 @@ static PyObject* native_parse_rows(PyObject* self, PyObject* args) {
     Py_END_ALLOW_THREADS
     if (status != SBSV_OK) {
         if (!PyErr_Occurred()) {
-            set_native_parse_error(status, state->parser);
+            set_status_error(status, state->parser, NativeParseError);
         }
         sbsv_parser_clear_rows(state->parser);
         return NULL;
     }
 
-    rows = PyList_New((Py_ssize_t)sbsv_parser_row_count(state->parser));
+    Py_ssize_t count = (Py_ssize_t)sbsv_parser_row_count(state->parser);
+    rows = PyList_New(count);
     if (rows == NULL) {
         sbsv_parser_clear_rows(state->parser);
         return NULL;
     }
-    for (i = 0; i < (Py_ssize_t)sbsv_parser_row_count(state->parser); ++i) {
+    for (i = 0; i < count; ++i) {
         PyObject* row = row_to_python(state, sbsv_parser_row_at(state->parser, (size_t)i));
         if (row == NULL) {
             Py_DECREF(rows);
@@ -577,7 +532,7 @@ static PyObject* native_parse_line(PyObject* self, PyObject* args) {
     Py_END_ALLOW_THREADS
     if (status != SBSV_OK) {
         if (!PyErr_Occurred()) {
-            set_native_parse_error(status, state->parser);
+            set_status_error(status, state->parser, NativeParseError);
         }
         return NULL;
     }

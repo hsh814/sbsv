@@ -1,5 +1,6 @@
 include libsbsv/include/sbsv.h
 include libsbsv/src/sbsv.c
+include libsbsv/src/sbsv_internal.h
 include libsbsv/src/sbsv_parser.c
 include sbsv/_native.pyi
 recursive-include tests *.py

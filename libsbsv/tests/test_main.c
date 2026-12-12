@@ -112,6 +112,29 @@ static int test_tokenize_escape(void) {
     return failed;
 }
 
+static int test_long_token_delimiters(void) {
+    sbsv_token_list tokens;
+    const char* text = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+    char line[512];
+    char expected[128];
+    int failed = 0;
+    snprintf(line, sizeof(line), "[ %s ] [v %s\\]x] [v \"%s]\"] [v %s[a]]", text, text, text, text);
+    failed |= assert_true(sbsv_tokenize_line_strict(line, &tokens) == SBSV_OK,
+        "plain, escaped, quoted and nested long tokens");
+    failed |= assert_true(tokens.count == 4, "all long fields retained");
+    if (!failed) {
+        failed |= assert_str_eq(tokens.items[0], text, "trim long token");
+        snprintf(expected, sizeof(expected), "v %s\\]x", text);
+        failed |= assert_str_eq(tokens.items[1], expected, "escaped closing bracket");
+        snprintf(expected, sizeof(expected), "v \"%s]\"", text);
+        failed |= assert_str_eq(tokens.items[2], expected, "quoted closing bracket");
+        snprintf(expected, sizeof(expected), "v %s[a]", text);
+        failed |= assert_str_eq(tokens.items[3], expected, "nested closing bracket");
+    }
+    sbsv_free_token_list(&tokens);
+    return failed;
+}
+
 static int test_tokenize_remove_noise(void) {
     sbsv_token_list tokens;
     int failed = 0;
@@ -543,6 +566,33 @@ static int test_parser_ordered_query(void) {
     return failed;
 }
 
+static int test_ordered_repeated_schemas(void) {
+    sbsv_parser* parser = sbsv_parser_new(SBSV_PARSER_DEFAULT);
+    const char* selected[] = {"[g] [a]", "g$c", "empty", "g$b", "g$a"};
+    const size_t ids[] = {0, 1, 1, 3, 4, 5, 5, 6};
+    const sbsv_row** rows = NULL;
+    size_t count, i;
+    int failed = 0;
+
+    failed |= assert_true(sbsv_parser_add_schema(parser, "[g] [a]") == SBSV_OK, "register a");
+    failed |= assert_true(sbsv_parser_add_schema(parser, "[g] [b]") == SBSV_OK, "register b");
+    failed |= assert_true(sbsv_parser_add_schema(parser, "[g] [c]") == SBSV_OK, "register c");
+    failed |= assert_true(sbsv_parser_add_schema(parser, "[empty]") == SBSV_OK, "register empty");
+    failed |= assert_true(sbsv_parser_add_schema(parser, "[other]") == SBSV_OK, "register other");
+    failed |= assert_true(sbsv_parser_loads(parser,
+        "[g][c]\n[g][a]\n[other]\n[g][b]\n[g][c]\n[g][a]\n[g][b]") == SBSV_OK,
+        "load interleaved rows");
+    failed |= assert_true(sbsv_parser_get_rows_in_order(parser, selected, 5, &rows, &count) == SBSV_OK,
+        "merge interleaved repeated selections");
+    failed |= assert_true(count == sizeof(ids) / sizeof(ids[0]), "repeat the selected rows");
+    for (i = 0; !failed && i < count; ++i) {
+        failed |= assert_true(rows[i] == sbsv_parser_row_at(parser, ids[i]), "ordered row identity");
+    }
+    sbsv_free_row_ref_array(rows);
+    sbsv_parser_free(parser);
+    return failed;
+}
+
 static int test_parser_index_boundaries(void) {
     sbsv_parser* parser = sbsv_parser_new(SBSV_PARSER_DEFAULT);
     const sbsv_row** rows = NULL;
@@ -765,6 +815,41 @@ static int test_parser_load_file_from_fp(void) {
         }
     }
 
+    if (fp != NULL) {
+        fclose(fp);
+    }
+    sbsv_parser_free(parser);
+    return failed;
+}
+
+static int test_long_file_and_reused_tokens(void) {
+    sbsv_parser* parser = sbsv_parser_new(SBSV_PARSER_DEFAULT);
+    FILE* fp = tmpfile();
+    size_t i;
+    int failed = 0;
+    const char* value;
+    failed |= assert_true(fp != NULL, "open long line file");
+    failed |= assert_true(sbsv_parser_add_schema(parser, "[log] [message: str]") == SBSV_OK,
+        "register log schema");
+    if (!failed) {
+        fputs("[log] [message ", fp);
+        for (i = 0; i < 10000; ++i) {
+            fputc('x', fp);
+        }
+        fputs("]\n[log] [message short]\n[log] [message \"last ]\"]", fp);
+        rewind(fp);
+        failed |= assert_true(sbsv_parser_load_file(parser, fp) == SBSV_OK, "read long and short lines");
+        failed |= assert_true(sbsv_parser_row_count(parser) == 3, "include final line without newline");
+    }
+    if (!failed) {
+        value = sbsv_row_get_string(sbsv_parser_row_at(parser, 0), "message");
+        failed |= assert_true(value != NULL && strlen(value) == 10000 && value[9999] == 'x',
+            "previous long value survives reuse");
+        failed |= assert_str_eq(sbsv_row_get_string(sbsv_parser_row_at(parser, 1), "message"),
+            "short", "short value");
+        failed |= assert_str_eq(sbsv_row_get_string(sbsv_parser_row_at(parser, 2), "message"),
+            "last ]", "quoted final value");
+    }
     if (fp != NULL) {
         fclose(fp);
     }
@@ -1071,6 +1156,7 @@ int main(void) {
     assert_no_error(test_escape_roundtrip(), "test_escape_roundtrip");
     assert_no_error(test_escape_examples(), "test_escape_examples");
     assert_no_error(test_tokenize_escape(), "test_tokenize_escape");
+    assert_no_error(test_long_token_delimiters(), "test_long_token_delimiters");
     assert_no_error(test_tokenize_remove_noise(), "test_tokenize_remove_noise");
     assert_no_error(test_parser_basic(), "test_parser_basic");
     assert_no_error(test_parser_nullable_and_list(), "test_parser_nullable_and_list");
@@ -1082,12 +1168,14 @@ int main(void) {
     assert_no_error(test_parser_group_and_index(), "test_parser_group_and_index");
     assert_no_error(test_parser_group_schema_realloc_safety(), "test_parser_group_schema_realloc_safety");
     assert_no_error(test_parser_ordered_query(), "test_parser_ordered_query");
+    assert_no_error(test_ordered_repeated_schemas(), "test_ordered_repeated_schemas");
     assert_no_error(test_parser_get_rows_by_schema(), "test_parser_get_rows_by_schema");
     assert_no_error(test_parser_index_boundaries(), "test_parser_index_boundaries");
     assert_no_error(test_parser_unknown_schema_error_context(), "test_parser_unknown_schema_error_context");
     assert_no_error(test_parser_malformed_unknown_schema_lines(), "test_parser_malformed_unknown_schema_lines");
     assert_no_error(test_parser_error_detail_not_corrupted(), "test_parser_error_detail_not_corrupted");
     assert_no_error(test_parser_load_file_from_fp(), "test_parser_load_file_from_fp");
+    assert_no_error(test_long_file_and_reused_tokens(), "test_long_file_and_reused_tokens");
     assert_no_error(test_parser_custom_void_pointer_type(), "test_parser_custom_void_pointer_type");
     assert_no_error(test_row_typed_getters(), "test_row_typed_getters");
     assert_no_error(test_parser_v020_string_rules(), "test_parser_v020_string_rules");

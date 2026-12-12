@@ -82,6 +82,47 @@ class TestNativeBackend(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parser.loads("[data]] [value 1]\n")
 
+    def test_shared_schema_prefixes_survive_growth_and_parser_reuse(self):
+        for native in (False, True):
+            with self.subTest(native=native):
+                parser = sbsv.parser(use_native=native)
+                parser.ignore_prefix("[LOG] [$code: int]", save_ignored=True)
+                for i in range(100):
+                    parser.add_schema(f"[app] [event] [s{i}] [v{i}: int]")
+                for invalid in ("[app] [event]", "[app] [event] [s5] [child]"):
+                    with self.assertRaises(ValueError):
+                        parser.add_schema(invalid)
+                lines = [
+                    f"[LOG] [{i}] [app] [event] [s{i}] [v{i} {i + 1}]"
+                    for i in reversed(range(100))
+                ]
+                for order in (lines, lines[::-1]):
+                    result = parser.loads("\n".join(order))
+                    for i in range(100):
+                        row = result["app"]["event"][f"s{i}"][0]
+                        self.assertEqual(row, {"$code": i, f"v{i}": i + 1})
+                        self.assertIs(row, parser.data[row.id])
+
+    def test_prefixed_malformed_unknown_does_not_run_converter(self):
+        for native in (False, True):
+            with self.subTest(native=native):
+                calls = []
+                parser = sbsv.parser(use_native=native)
+                parser.add_custom_type("record", lambda x: calls.append(x) or x)
+                parser.ignore_prefix("[$tag: record]", save_ignored=True)
+                parser.add_schema("[app] [known] [values: list[record]]")
+                result = parser.loads(
+                    '[skip] [app] [unknown] [values "bad]\n'
+                    "[keep] [app] [known] [values [one] [two]]"
+                )
+                self.assertEqual(calls, ["keep", "one", "two"])
+                self.assertEqual(
+                    result["app"]["known"][0],
+                    {"$tag": "keep", "values": ["one", "two"]},
+                )
+                with self.assertRaises(ValueError):
+                    parser.loads("[fail] [app] [known] [values [one]")
+
     def test_native_backend_does_not_accept_extended_c_float_syntax(self):
         parser = sbsv.parser()
         parser.add_schema("[data] [value: float]")

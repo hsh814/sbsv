@@ -180,7 +180,7 @@ elems = parser.get_result_in_order(["[data] [string]", "[data] [token]"])
 elems = parser.get_result_in_order(["data$string", "data$token"])
 ```
 - Calling `get_result_in_order()` with no arguments returns `parser.data` directly.
-- Filtered queries (`get_result_in_order(schemas)`) merge the already ordered schema rows (or copy the row list when one nonempty schema is selected). Modifying that returned list does not mutate the parser's stored lists, though the elements themselves are the original `SbsvData` row objects.
+- Filtered queries (`get_result_in_order(schemas)`) return a new list of the original `SbsvData` objects. A single nonempty schema or a selection covering all rows exactly once only needs a list copy. Other selections merge the ordered schema rows. Repeated schema names repeat those rows in the result.
 
 You can build schema IDs (`"node"`, `"data$string"`) with `sbsv.get_schema_id()`:
 ```python

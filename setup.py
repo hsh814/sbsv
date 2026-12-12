@@ -9,7 +9,7 @@ setup(
                 "libsbsv/src/sbsv.c",
                 "libsbsv/src/sbsv_parser.c",
             ],
-            include_dirs=["libsbsv/include"],
+            include_dirs=["libsbsv/include", "libsbsv/src"],
             optional=True,
         )
     ]

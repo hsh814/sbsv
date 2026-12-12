@@ -40,6 +40,16 @@ def test_ordered_queries_preserve_order_and_row_identity(parsed, schemas, names)
     assert len(parsed.schema["graph$node"].data) == 13
 
 
+@pytest.mark.parametrize("use_native", [False, True])
+def test_equal_row_count_does_not_imply_full_coverage(use_native):
+    parser = sbsv.parser(use_native=use_native)
+    parser.add_schema("[graph] [node]").add_schema("[graph] [edge]")
+    parser.loads("[graph] [node]\n[graph] [edge]\n" * 4)
+    rows = parser.get_result_in_order(["graph$node", "[graph] [node]"])
+    assert [row.id for row in rows] == [0, 0, 2, 2, 4, 4, 6, 6]
+    assert rows[0] is rows[1] is parser.data[0]
+
+
 def test_range_queries_include_boundaries_and_handle_empty_ranges(parsed):
     for schema in ("[graph] [node]", "graph$edge", "empty"):
         rows = parsed.get_result_in_order([schema])
