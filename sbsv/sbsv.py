@@ -648,11 +648,6 @@ class parser:
         if self.group_start.get(name) == -1:
             self.group_start[name] = row.id
 
-    def _can_use_native(self, content: Optional[str] = None) -> bool:
-        if not self.use_native or _native is None:
-            return False
-        return content is None or "\0" not in content
-
     def _get_native_backend(self):
         if self._native_backend is None:
             native = _native
@@ -676,17 +671,18 @@ class parser:
 
     def _try_load_native(self, content: str) -> bool:
         native = _native
-        if native is None or not self._can_use_native(content):
+        if not self.use_native or native is None:
             return False
         try:
-            rows = native.parse_rows(self._get_native_backend(), content)
+            self.data = native.parse_rows(
+                self._get_native_backend(),
+                content,
+                tuple(schema.data for schema in self.schema.values()),
+            )
         except native.NativeParseError:
             return False
-        # The extension already assigns global IDs and returns rows in order.
-        self.data = rows
-        for row in rows:
-            self.schema[row.schema_name].data.append(row)
-            if self.groups:
+        if self.groups:
+            for row in self.data:
                 self._update_groups(row)
         return True
 
@@ -742,11 +738,10 @@ class parser:
         self, line: str, line_number: Optional[int] = None
     ) -> Optional[SbsvData]:
         native = _native
-        if native is not None and self._can_use_native(line):
+        if self.use_native and native is not None:
+            backend = self._native_backend or self._get_native_backend()
             try:
-                return native.parse_line(
-                    self._get_native_backend(), line, line_number or 0
-                )
+                return native.parse_line(backend, line, line_number or 0)
             except native.NativeParseError:
                 pass
         return self._parse_line_python(line, line_number)
@@ -758,7 +753,7 @@ class parser:
         self.append_row_to_data(sbsv_data)
 
     def load(self, fp: TextIO) -> dict:
-        if self._can_use_native() and hasattr(fp, "read"):
+        if self.use_native and _native is not None and hasattr(fp, "read"):
             content = fp.read()
             if isinstance(content, str):
                 return self.loads(content)

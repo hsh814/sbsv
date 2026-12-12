@@ -67,6 +67,7 @@ parser = sbsv.parser(use_native=False)  # forces the pure Python parser
 
 Notes on parser lifecycle and execution:
 - Native `load()` reads the supplied text stream in one operation; use `use_native=False` when input must be consumed line by line.
+- With no custom types registered, native bulk parsing converts rows in batches to limit temporary memory. The input and the returned Python rows still occupy memory; use `parse_line_detached()` for streaming without retaining rows.
 - Each `load()` or `loads()` call replaces that parser's previous rows and group state.
 - `parse_line()` is the incremental, append-oriented API; call `parser.post_process()` after the final line to populate `parser.get_result()` and close any open trailing group.
 - `clone()` copies parser configuration (custom types, ignored prefix, schemas, and groups) with independent result and group state.

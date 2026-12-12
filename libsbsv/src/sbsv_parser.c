@@ -1373,6 +1373,73 @@ static sbsv_status sbsv_parse_list_value(
     return status;
 }
 
+/* Parse the magnitude as unsigned so LLONG_MIN and the full hex range fit.
+ * After overflow, keep validating digits before retaining the original text. */
+static sbsv_status sbsv_parse_integer(
+    sbsv_parser* parser, int hex, const char* value, sbsv_value* out
+) {
+    const char* p = value;
+    unsigned long long magnitude = 0;
+    int negative, overflow = 0;
+
+    while (sbsv_is_space_char(*p)) {
+        ++p;
+    }
+    negative = *p == '-';
+    if (negative || *p == '+') {
+        ++p;
+    }
+    if (hex && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+    }
+    if (*p == '\0') {
+        goto invalid;
+    }
+    if (hex) {
+        for (; *p != '\0'; ++p) {
+            unsigned digit = (unsigned char)*p - '0';
+            if (digit > 9) {
+                digit = ((unsigned char)*p | 32u) - 'a';
+                if (digit > 5) {
+                    goto invalid;
+                }
+                digit += 10;
+            }
+            overflow |= magnitude > ULLONG_MAX / 16;
+            magnitude = magnitude * 16 + digit;
+        }
+    } else {
+        for (; *p != '\0'; ++p) {
+            unsigned digit = (unsigned char)*p - '0';
+            if (digit > 9) {
+                goto invalid;
+            }
+            overflow |= magnitude > ULLONG_MAX / 10
+                || (magnitude == ULLONG_MAX / 10 && digit > ULLONG_MAX % 10);
+            magnitude = magnitude * 10 + digit;
+        }
+    }
+    if (overflow || (negative && magnitude > (unsigned long long)LLONG_MAX + 1)
+        || (!negative && !hex && magnitude > LLONG_MAX)) {
+        out->type = hex ? SBSV_VALUE_BIG_HEX : SBSV_VALUE_BIG_INT;
+    } else if (!negative && magnitude > LLONG_MAX) {
+        out->type = SBSV_VALUE_UINT;
+        out->data.uint_value = magnitude;
+    } else {
+        out->type = SBSV_VALUE_INT;
+        if (magnitude > LLONG_MAX) {
+            out->data.int_value = LLONG_MIN;
+        } else {
+            out->data.int_value = negative ? -(long long)magnitude : (long long)magnitude;
+        }
+    }
+    return SBSV_OK;
+
+invalid:
+    sbsv_parser_set_error(parser, "Invalid %s value: %s", hex ? "hex" : "int", value);
+    return SBSV_ERR_INVALID_ARG;
+}
+
 static sbsv_status sbsv_parse_value(
     sbsv_parser* parser,
     const sbsv_field_type* type,
@@ -1399,73 +1466,14 @@ static sbsv_status sbsv_parse_value(
         value = decoded;
     }
 
-    if (type->kind == FIELD_INT) {
-        long long parsed;
-        errno = 0;
-        parsed = strtoll(value, &end_ptr, 10);
-        if (errno == ERANGE && *end_ptr == '\0') {
-            char* big_int = decoded;
-            if (big_int == NULL) {
-                big_int = sbsv_strdup_local(value);
-                if (big_int == NULL) {
-                    return SBSV_ERR_ALLOC;
-                }
-            }
-            out_value->type = SBSV_VALUE_BIG_INT;
-            out_value->data.string_value = big_int;
-            return SBSV_OK;
+    if (type->kind == FIELD_INT || type->kind == FIELD_HEX) {
+        sbsv_status status = sbsv_parse_integer(parser, type->kind == FIELD_HEX, value, out_value);
+        if (status == SBSV_OK && (out_value->type == SBSV_VALUE_BIG_INT || out_value->type == SBSV_VALUE_BIG_HEX)) {
+            out_value->data.string_value = decoded != NULL ? decoded : sbsv_strdup_local(value);
+            return out_value->data.string_value == NULL ? SBSV_ERR_ALLOC : SBSV_OK;
         }
-        if (errno != 0 || *end_ptr != '\0') {
-            sbsv_parser_set_error(parser, "Invalid int value: %s", value);
-            free(decoded);
-            return SBSV_ERR_INVALID_ARG;
-        }
-        out_value->type = SBSV_VALUE_INT;
-        out_value->data.int_value = parsed;
         free(decoded);
-        return SBSV_OK;
-    }
-
-    if (type->kind == FIELD_HEX) {
-        unsigned long long parsed;
-        errno = 0;
-        if (value[0] == '-') {
-            long long signed_parsed = strtoll(value, &end_ptr, 16);
-            if (errno == 0 && end_ptr != value && *end_ptr == '\0') {
-                out_value->type = SBSV_VALUE_INT;
-                out_value->data.int_value = signed_parsed;
-                free(decoded);
-                return SBSV_OK;
-            }
-        } else {
-            parsed = strtoull(value, &end_ptr, 16);
-            if (errno == 0 && end_ptr != value && *end_ptr == '\0') {
-                if (parsed <= (unsigned long long)LLONG_MAX) {
-                    out_value->type = SBSV_VALUE_INT;
-                    out_value->data.int_value = (long long)parsed;
-                } else {
-                    out_value->type = SBSV_VALUE_UINT;
-                    out_value->data.uint_value = parsed;
-                }
-                free(decoded);
-                return SBSV_OK;
-            }
-        }
-        if (errno == ERANGE && end_ptr != value && *end_ptr == '\0') {
-            char* big_hex = decoded;
-            if (big_hex == NULL) {
-                big_hex = sbsv_strdup_local(value);
-                if (big_hex == NULL) {
-                    return SBSV_ERR_ALLOC;
-                }
-            }
-            out_value->type = SBSV_VALUE_BIG_HEX;
-            out_value->data.string_value = big_hex;
-            return SBSV_OK;
-        }
-        sbsv_parser_set_error(parser, "Invalid hex value: %s", value);
-        free(decoded);
-        return SBSV_ERR_INVALID_ARG;
+        return status;
     }
 
     if (type->kind == FIELD_FLOAT) {
@@ -1654,36 +1662,41 @@ static sbsv_status sbsv_parser_append_row(sbsv_parser* parser, sbsv_schema* sche
     return SBSV_OK;
 }
 
-static int sbsv_token_key_matches(
-    const char* key,
-    size_t key_len,
-    const sbsv_schema_field* field
+/* The usual key is already in schema order. Only split and unescape a
+ * mismatching key if it might be an encoded spelling of the expected name. */
+static sbsv_status sbsv_match_field(
+    char* token, const sbsv_schema_field* field, const char** value
 ) {
-    char* encoded;
-    char* decoded = NULL;
-    int matches;
-
-    if (
-        (key_len == 0 || key[0] != '"')
-        && memchr(key, '\\', key_len) == NULL
-    ) {
-        return field->name_length == key_len && memcmp(field->name, key, key_len) == 0;
+    size_t length = field->name_length;
+    if (strncmp(token, field->name, length) != 0
+        || (token[length] != '\0' && !sbsv_is_space_char(token[length]))) {
+        char* decoded = NULL;
+        char delimiter;
+        int matches;
+        sbsv_status status;
+        length = sbsv_key_length(token);
+        if (token[0] != '"' && memchr(token, '\\', length) == NULL) {
+            return SBSV_OK;
+        }
+        delimiter = token[length];
+        token[length] = '\0';
+        status = sbsv_unescape_str(token, &decoded);
+        token[length] = delimiter;
+        if (status != SBSV_OK) {
+            return status;
+        }
+        matches = strcmp(field->name, decoded) == 0;
+        free(decoded);
+        if (!matches) {
+            return SBSV_OK;
+        }
     }
-
-    encoded = (char*)malloc(key_len + 1);
-    if (encoded == NULL) {
-        return -1;
+    token += length;
+    while (sbsv_is_space_char(*token)) {
+        ++token;
     }
-    memcpy(encoded, key, key_len);
-    encoded[key_len] = '\0';
-    if (sbsv_unescape_str(encoded, &decoded) != SBSV_OK) {
-        free(encoded);
-        return -1;
-    }
-    matches = strcmp(field->name, decoded) == 0;
-    free(decoded);
-    free(encoded);
-    return matches;
+    *value = token;
+    return SBSV_OK;
 }
 
 static sbsv_status sbsv_parse_row_for_schema(
@@ -1746,26 +1759,17 @@ static sbsv_status sbsv_parse_row_for_schema(
         dest->name_with_tag = field->name_with_tag;
         dest->name = field->name;
 
-        while (start < token_count) {
-            const char* key = tokens[start++];
-            size_t length = sbsv_key_length(key);
-            int matches;
-            if (length == 0) {
-                sbsv_parser_set_error(parser, "Invalid data %s: empty name", key);
+        while (start < token_count && value == NULL) {
+            char* token = tokens[start++];
+            if (*token == '\0') {
+                sbsv_parser_set_error(parser, "Invalid data: empty name");
                 status = SBSV_ERR_INVALID_ARG;
                 goto fail;
             }
-            matches = sbsv_token_key_matches(key, length, field);
-            if (matches < 0) {
-                status = SBSV_ERR_ALLOC;
+            status = sbsv_match_field(token, field, &value);
+            if (status != SBSV_OK) {
+                sbsv_parser_set_error(parser, "Invalid field name in [%s]", token);
                 goto fail;
-            }
-            if (matches) {
-                value = key + length;
-                while (sbsv_is_space_char(*value)) {
-                    ++value;
-                }
-                break;
             }
         }
         if (value == NULL) {
@@ -1799,7 +1803,7 @@ fail:
     return status;
 }
 
-static sbsv_status sbsv_parse_line_buffer(
+sbsv_status sbsv_parse_line_buffer(
     sbsv_parser* parser, const char* line, size_t length, size_t line_number,
     sbsv_token_buffer* tokens, sbsv_row** detached
 ) {
@@ -1925,24 +1929,55 @@ sbsv_status sbsv_parser_finish(sbsv_parser* parser) {
     return SBSV_OK;
 }
 
+static sbsv_status sbsv_read_line(sbsv_parser* parser, sbsv_reader* reader, sbsv_row** detached) {
+    const char* line = reader->cursor;
+    const char* end = strchr(line, '\n');
+    size_t length = end == NULL ? strlen(line) : (size_t)(end - line);
+    reader->cursor = end == NULL ? line + length : end + 1;
+    return sbsv_parse_line_buffer(parser, line, length, ++reader->line_number, &reader->tokens, detached);
+}
+
+sbsv_status sbsv_read_batch(
+    sbsv_parser* parser, sbsv_reader* reader, sbsv_row_batch* batch, size_t limit
+) {
+    while (*reader->cursor != '\0' && batch->count < limit) {
+        sbsv_row* row = NULL;
+        sbsv_status status = sbsv_read_line(parser, reader, &row);
+        if (status != SBSV_OK) {
+            return status;
+        }
+        if (row != NULL) {
+            status = sbsv_grow_array((void**)&batch->rows, sizeof(*batch->rows), &batch->capacity, batch->count + 1);
+            if (status != SBSV_OK) {
+                sbsv_row_free(row);
+                return status;
+            }
+            batch->rows[batch->count++] = row;
+        }
+    }
+    return SBSV_OK;
+}
+
+void sbsv_clear_batch(sbsv_row_batch* batch) {
+    size_t i;
+    for (i = 0; i < batch->count; ++i) {
+        sbsv_row_free(batch->rows[i]);
+    }
+    batch->count = 0;
+}
+
 sbsv_status sbsv_parser_loads(sbsv_parser* parser, const char* content) {
-    sbsv_token_buffer tokens = {0};
-    size_t line_number = 1;
+    sbsv_reader reader = {0};
     sbsv_status status = SBSV_OK;
 
     if (parser == NULL || content == NULL) {
         return SBSV_ERR_INVALID_ARG;
     }
-    while (*content != '\0') {
-        const char* end = strchr(content, '\n');
-        size_t length = end == NULL ? strlen(content) : (size_t)(end - content);
-        status = sbsv_parse_line_buffer(parser, content, length, line_number++, &tokens, NULL);
-        if (status != SBSV_OK || end == NULL) {
-            break;
-        }
-        content = end + 1;
+    reader.cursor = content;
+    while (*reader.cursor != '\0' && status == SBSV_OK) {
+        status = sbsv_read_line(parser, &reader, NULL);
     }
-    free(tokens.items);
+    free(reader.tokens.items);
     return status == SBSV_OK ? sbsv_parser_finish(parser) : status;
 }
 

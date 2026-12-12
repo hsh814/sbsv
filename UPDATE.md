@@ -1,3 +1,13 @@
+## v0.3.3
+
+### Changed
+- Speed up schema registration, parsing, string escaping, and ordered queries.
+- Reduce peak memory during native bulk parsing when no custom types are registered.
+
+### Fixed
+- Preserve unmatched brackets inside quoted values in the pure Python parser.
+- Skip malformed lines under unknown sub-schemas when `ignore_unknown=True`.
+
 ## v0.3.2
 - Code simplification
 

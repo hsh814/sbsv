@@ -1119,6 +1119,38 @@ static int test_parser_big_int(void) {
     return failed;
 }
 
+static int test_integer_boundaries(void) {
+    sbsv_parser* parser = sbsv_parser_new(SBSV_PARSER_DEFAULT);
+    const sbsv_row* row;
+    int failed = 0;
+    int valid = 0;
+    failed |= assert_true(sbsv_parser_add_schema(parser,
+        "[n] [min: int] [below: int] [above: int] [wide: hex] [big: hex]") == SBSV_OK,
+        "integer boundary schema");
+    failed |= assert_true(sbsv_parser_loads(parser,
+        "[n] [min -9223372036854775808] [below -9223372036854775809] "
+        "[above +9223372036854775808] [wide +0XFFFFFFFFFFFFFFFF] "
+        "[big \"-0x10000000000000000\"]") == SBSV_OK, "integer boundary values");
+    if (!failed) {
+        row = sbsv_parser_row_at(parser, 0);
+        failed |= assert_true(sbsv_row_get_int(row, "min", &valid) == (-9223372036854775807LL - 1)
+            && valid, "minimum signed integer");
+        failed |= assert_str_eq(sbsv_row_get_big_int(row, "below"), "-9223372036854775809",
+            "negative decimal outside signed range");
+        failed |= assert_str_eq(sbsv_row_get_big_int(row, "above"), "+9223372036854775808",
+            "positive decimal outside signed range");
+        failed |= assert_true(sbsv_row_get_uint(row, "wide", &valid) == 0xffffffffffffffffULL
+            && valid, "maximum unsigned hex");
+        failed |= assert_str_eq(sbsv_row_get_big_int(row, "big"), "-0x10000000000000000",
+            "quoted hex outside unsigned range");
+    }
+    failed |= assert_true(sbsv_parser_loads(parser,
+        "[n] [min 18446744073709551616x] [below 0] [above 0] [wide 0] [big 0]") == SBSV_ERR_INVALID_ARG,
+        "overflow must not skip trailing invalid digits");
+    sbsv_parser_free(parser);
+    return failed;
+}
+
 static int test_strict_parser_syntax(void) {
     sbsv_token_list tokens;
     sbsv_parser* parser;
@@ -1183,6 +1215,7 @@ int main(void) {
     assert_no_error(test_body_parser(), "test_body_parser");
     assert_no_error(test_schema_validation_v020(), "test_schema_validation_v020");
     assert_no_error(test_parser_big_int(), "test_parser_big_int");
+    assert_no_error(test_integer_boundaries(), "test_integer_boundaries");
     assert_no_error(test_strict_parser_syntax(), "test_strict_parser_syntax");
 
     printf("sbsv C tests passed\n");

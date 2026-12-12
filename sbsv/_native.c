@@ -3,6 +3,8 @@
 
 #include "sbsv_internal.h"
 
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define NATIVE_PARSER_CAPSULE "sbsv._native.Parser"
@@ -19,6 +21,7 @@ typedef struct {
     PyObject* row_type;
     native_schema_cache* schema_caches;
     size_t schema_cache_count;
+    sbsv_token_buffer line_tokens;
 } native_parser;
 
 typedef struct {
@@ -34,7 +37,8 @@ static int unicode_as_c_string(
     PyObject* value,
     const char** output,
     Py_ssize_t* length,
-    const char* context
+    const char* context,
+    PyObject* nul_error
 ) {
     const char* encoded;
     Py_ssize_t encoded_length;
@@ -48,7 +52,7 @@ static int unicode_as_c_string(
         return 0;
     }
     if (memchr(encoded, '\0', (size_t)encoded_length) != NULL) {
-        PyErr_Format(PyExc_ValueError, "%s contains an embedded NUL character", context);
+        PyErr_Format(nul_error, "%s contains an embedded NUL character", context);
         return 0;
     }
     *output = encoded;
@@ -189,7 +193,7 @@ static native_schema_cache* native_parser_get_schema_cache(
     return cache;
 }
 
-static PyObject* row_to_python(native_parser* state, const sbsv_row* row) {
+static PyObject* row_to_python(native_parser* state, const sbsv_row* row, Py_ssize_t index) {
     native_schema_cache* cache;
     PyObject* result;
     size_t i;
@@ -198,7 +202,7 @@ static PyObject* row_to_python(native_parser* state, const sbsv_row* row) {
     if (cache == NULL) {
         return NULL;
     }
-    PyObject* id = PyLong_FromSsize_t(row->id == (size_t)-1 ? -1 : (Py_ssize_t)row->id);
+    PyObject* id = PyLong_FromSsize_t(index);
     if (id == NULL) {
         return NULL;
     }
@@ -267,6 +271,7 @@ static void native_parser_capsule_free(PyObject* capsule) {
         return;
     }
     native_parser_clear_schema_caches(state);
+    free(state->line_tokens.items);
     sbsv_parser_free(state->parser);
     Py_XDECREF(state->custom_types);
     Py_XDECREF(state->row_type);
@@ -359,7 +364,7 @@ static PyObject* native_compile_parser(PyObject* self, PyObject* args, PyObject*
                 PyErr_SetString(PyExc_TypeError, "custom type converter must be callable");
                 goto fail;
             }
-            if (!unicode_as_c_string(key, &type_name, &type_name_length, "custom type name")) {
+            if (!unicode_as_c_string(key, &type_name, &type_name_length, "custom type name", PyExc_ValueError)) {
                 goto fail;
             }
             (void)type_name_length;
@@ -383,7 +388,7 @@ static PyObject* native_compile_parser(PyObject* self, PyObject* args, PyObject*
                 ignored_prefix_object,
                 &prefix,
                 &prefix_length,
-                "ignored_prefix")) {
+                "ignored_prefix", PyExc_ValueError)) {
             goto fail;
         }
         (void)prefix_length;
@@ -398,7 +403,7 @@ static PyObject* native_compile_parser(PyObject* self, PyObject* args, PyObject*
         PyObject* schema_object = PySequence_Fast_GET_ITEM(schemas, i);
         const char* schema;
         Py_ssize_t schema_length;
-        if (!unicode_as_c_string(schema_object, &schema, &schema_length, "schema")) {
+        if (!unicode_as_c_string(schema_object, &schema, &schema_length, "schema", PyExc_ValueError)) {
             goto fail;
         }
         (void)schema_length;
@@ -447,55 +452,87 @@ fail:
 
 static PyObject* native_parse_rows(PyObject* self, PyObject* args) {
     PyObject* capsule;
-    PyObject* content_object;
-    native_parser* state;
-    const char* content;
-    Py_ssize_t content_length;
-    sbsv_status status;
+    PyObject* content;
+    PyObject* buckets;
     PyObject* rows;
-    Py_ssize_t i;
+    native_parser* state;
+    sbsv_reader reader = {0};
+    sbsv_row_batch batch = {0};
+    Py_ssize_t length;
+    size_t limit, i;
 
     (void)self;
-    if (!PyArg_ParseTuple(args, "OU:parse_rows", &capsule, &content_object)) {
+    if (!PyArg_ParseTuple(args, "OUO!:parse_rows", &capsule, &content, &PyTuple_Type, &buckets)) {
         return NULL;
     }
     state = native_parser_from_capsule(capsule);
-    if (state == NULL) {
+    if (state == NULL || !unicode_as_c_string(content, &reader.cursor, &length, "content", NativeParseError)) {
         return NULL;
     }
-    if (!unicode_as_c_string(content_object, &content, &content_length, "content")) {
+    if ((size_t)PyTuple_GET_SIZE(buckets) != state->schema_cache_count) {
+        PyErr_SetString(PyExc_ValueError, "expected one row list per schema");
         return NULL;
     }
-    (void)content_length;
-
-    Py_BEGIN_ALLOW_THREADS
-    status = sbsv_parser_loads(state->parser, content);
-    Py_END_ALLOW_THREADS
-    if (status != SBSV_OK) {
-        if (!PyErr_Occurred()) {
-            set_status_error(status, state->parser, NativeParseError);
-        }
-        sbsv_parser_clear_rows(state->parser);
-        return NULL;
-    }
-
-    Py_ssize_t count = (Py_ssize_t)sbsv_parser_row_count(state->parser);
-    rows = PyList_New(count);
-    if (rows == NULL) {
-        sbsv_parser_clear_rows(state->parser);
-        return NULL;
-    }
-    for (i = 0; i < count; ++i) {
-        PyObject* row = row_to_python(state, sbsv_parser_row_at(state->parser, (size_t)i));
-        if (row == NULL) {
-            Py_DECREF(rows);
-            sbsv_parser_clear_rows(state->parser);
+    for (i = 0; i < state->schema_cache_count; ++i) {
+        PyObject* bucket = PyTuple_GET_ITEM(buckets, (Py_ssize_t)i);
+        if (!PyList_CheckExact(bucket) || PyList_GET_SIZE(bucket) != 0) {
+            PyErr_SetString(PyExc_TypeError, "schema row lists must be empty");
             return NULL;
         }
-        PyList_SET_ITEM(rows, i, row);
     }
-    sbsv_parser_clear_rows(state->parser);
+    rows = PyList_New(0);
+    if (rows == NULL) {
+        return NULL;
+    }
+    /* Custom callbacks must not run before the entire input is known to
+     * parse successfully: a later syntax error can trigger Python fallback. */
+    limit = PyDict_Size(state->custom_types) == 0 ? 256 : SIZE_MAX;
+    while (*reader.cursor != '\0') {
+        sbsv_status status;
+        Py_ssize_t base = PyList_GET_SIZE(rows);
+
+        Py_BEGIN_ALLOW_THREADS
+        status = sbsv_read_batch(state->parser, &reader, &batch, limit);
+        Py_END_ALLOW_THREADS
+        if (status != SBSV_OK) {
+            set_status_error(status, state->parser, NativeParseError);
+            goto fail;
+        }
+        for (i = 0; i < batch.count; ++i) {
+            PyObject* row = row_to_python(state, batch.rows[i], base + (Py_ssize_t)i);
+            if (row == NULL) {
+                goto fail;
+            }
+            int added = PyList_Append(rows, row);
+            Py_DECREF(row);
+            if (added < 0) {
+                goto fail;
+            }
+        }
+        /* Publish only after all callbacks in this batch have succeeded. */
+        for (i = 0; i < batch.count; ++i) {
+            size_t index = sbsv_row_schema_index(batch.rows[i]);
+            PyObject* bucket = PyTuple_GET_ITEM(buckets, (Py_ssize_t)index);
+            if (PyList_Append(bucket, PyList_GET_ITEM(rows, base + (Py_ssize_t)i)) < 0) {
+                goto fail;
+            }
+        }
+        sbsv_clear_batch(&batch);
+    }
+    free(batch.rows);
+    free(reader.tokens.items);
     return rows;
+
+fail:
+    sbsv_clear_batch(&batch);
+    free(batch.rows);
+    free(reader.tokens.items);
+    Py_DECREF(rows);
+    for (i = 0; i < state->schema_cache_count; ++i) {
+        PyObject* bucket = PyTuple_GET_ITEM(buckets, (Py_ssize_t)i);
+        PyList_SetSlice(bucket, 0, PyList_GET_SIZE(bucket), NULL);
+    }
+    return NULL;
 }
 
 static PyObject* native_parse_line(PyObject* self, PyObject* args) {
@@ -517,19 +554,22 @@ static PyObject* native_parse_line(PyObject* self, PyObject* args) {
     if (state == NULL) {
         return NULL;
     }
-    if (!unicode_as_c_string(line_object, &line, &line_length, "line")) {
+    if (!unicode_as_c_string(line_object, &line, &line_length, "line", NativeParseError)) {
         return NULL;
     }
-    (void)line_length;
 
-    Py_BEGIN_ALLOW_THREADS
-    status = sbsv_parser_parse_line_detached(
-        state->parser,
-        line,
-        (size_t)line_number,
-        &row
-    );
-    Py_END_ALLOW_THREADS
+    /* Reuse scratch under the GIL for ordinary log lines. A large outlier
+     * must not pin its token buffer for the remaining life of the parser. */
+    if (line_length <= 64 * 1024) {
+        status = sbsv_parse_line_buffer(
+            state->parser, line, (size_t)line_length, (size_t)line_number,
+            &state->line_tokens, &row
+        );
+    } else {
+        Py_BEGIN_ALLOW_THREADS
+        status = sbsv_parser_parse_line_detached(state->parser, line, (size_t)line_number, &row);
+        Py_END_ALLOW_THREADS
+    }
     if (status != SBSV_OK) {
         if (!PyErr_Occurred()) {
             set_status_error(status, state->parser, NativeParseError);
@@ -539,7 +579,7 @@ static PyObject* native_parse_line(PyObject* self, PyObject* args) {
     if (row == NULL) {
         Py_RETURN_NONE;
     }
-    result = row_to_python(state, row);
+    result = row_to_python(state, row, -1);
     sbsv_row_free(row);
     return result;
 }
